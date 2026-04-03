@@ -8,6 +8,8 @@ import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
+from src.embeddings import ItemEmbeddingStore, UserEmbeddingProfile, candidate_embedding_features
+
 
 def _normalize_title(text: str) -> str:
     text = (text or "").lower()
@@ -106,12 +108,21 @@ def build_user_intent(user_train_df: pd.DataFrame, catalog_df: pd.DataFrame, ref
     }
 
 
-def retrieve_candidates(user_id: str, user_train_df: pd.DataFrame, catalog_df: pd.DataFrame, intent: dict, cfg: dict) -> pd.DataFrame:
+def retrieve_candidates(
+    user_id: str,
+    user_train_df: pd.DataFrame,
+    catalog_df: pd.DataFrame,
+    intent: dict,
+    cfg: dict,
+    item_store: ItemEmbeddingStore | None = None,
+    embedding_profile: UserEmbeddingProfile | None = None,
+) -> pd.DataFrame:
     del user_id, user_train_df  # interface symmetry
 
     max_candidates = int(cfg.get("discovery", {}).get("max_candidates", 2000))
     per_cat_limit = int(cfg.get("discovery", {}).get("per_category_limit", 300))
     top_global = int(cfg.get("discovery", {}).get("global_quality_fallback", 700))
+    semantic_top_k = int(cfg.get("embeddings", {}).get("semantic_top_k", 250))
 
     top_categories = intent.get("top_categories", [])
     bought_items = intent.get("bought_items", set())
@@ -122,18 +133,71 @@ def retrieve_candidates(user_id: str, user_train_df: pd.DataFrame, catalog_df: p
         top_cat_df = top_cat_df.sort_values("quality_prior", ascending=False)
         for cat in top_categories:
             part = top_cat_df[top_cat_df["category_id"] == cat].head(per_cat_limit)
+            if not part.empty:
+                part = part.assign(
+                    heuristic_candidate=1,
+                    semantic_candidate=0,
+                    semantic_similarity=0.0,
+                )
             candidates.append(part)
 
-    candidates.append(catalog_df.sort_values("quality_prior", ascending=False).head(top_global))
+    global_fallback = catalog_df.sort_values("quality_prior", ascending=False).head(top_global)
+    if not global_fallback.empty:
+        global_fallback = global_fallback.assign(
+            heuristic_candidate=1,
+            semantic_candidate=0,
+            semantic_similarity=0.0,
+        )
+    candidates.append(global_fallback)
 
-    cands = pd.concat(candidates, ignore_index=True).drop_duplicates(subset=["item_id"])
+    heuristic_cands = pd.concat(candidates, ignore_index=True).drop_duplicates(subset=["item_id"])
+    heuristic_cands = heuristic_cands.head(max_candidates).reset_index(drop=True)
+
+    semantic_cands = pd.DataFrame(columns=list(catalog_df.columns) + ["heuristic_candidate", "semantic_candidate", "semantic_similarity"])
+    if item_store is not None and embedding_profile is not None and semantic_top_k > 0:
+        seed_vector = (
+            embedding_profile.buy_embedding
+            if embedding_profile.buy_embedding is not None
+            else embedding_profile.overall_embedding
+        )
+        top_semantic = item_store.topk(seed_vector, top_k=semantic_top_k, exclude_ids=bought_items)
+        if not top_semantic.empty:
+            semantic_cands = catalog_df.merge(top_semantic, on="item_id", how="inner")
+            semantic_cands["heuristic_candidate"] = 0
+            semantic_cands["semantic_candidate"] = 1
+
+    candidate_frames = [heuristic_cands]
+    if not semantic_cands.empty:
+        candidate_frames.append(semantic_cands)
+    cands = pd.concat(candidate_frames, ignore_index=True, sort=False)
+    if cands.empty:
+        return cands
+
+    cands["heuristic_candidate"] = pd.to_numeric(cands["heuristic_candidate"], errors="coerce").fillna(0).astype(int)
+    cands["semantic_candidate"] = pd.to_numeric(cands["semantic_candidate"], errors="coerce").fillna(0).astype(int)
+    cands["semantic_similarity"] = pd.to_numeric(cands["semantic_similarity"], errors="coerce").fillna(0.0).astype(float)
+
+    cands = (
+        cands.sort_values(
+            ["heuristic_candidate", "semantic_candidate", "semantic_similarity", "quality_prior"],
+            ascending=[False, False, False, False],
+        )
+        .groupby("item_id", as_index=False)
+        .agg(
+            {
+                **{col: "first" for col in catalog_df.columns if col != "item_id"},
+                "heuristic_candidate": "max",
+                "semantic_candidate": "max",
+                "semantic_similarity": "max",
+            }
+        )
+    )
     cands = cands[~cands["item_id"].isin(bought_items)]
 
     if cands.empty:
         return cands
 
-    cands = cands.head(max_candidates).reset_index(drop=True)
-    return cands
+    return cands.reset_index(drop=True)
 
 
 def score_discovery_candidates(
@@ -142,6 +206,8 @@ def score_discovery_candidates(
     user_train_df: pd.DataFrame,
     catalog_df: pd.DataFrame,
     cfg: dict,
+    item_store: ItemEmbeddingStore | None = None,
+    embedding_profile: UserEmbeddingProfile | None = None,
 ) -> pd.DataFrame:
     del user_train_df, catalog_df  # interface symmetry for future expansions
 
@@ -179,7 +245,48 @@ def score_discovery_candidates(
     else:
         title_sim = pd.Series(np.zeros(len(scored)))
 
-    scored["C"] = (0.7 * title_sim.values + 0.3 * category_match.values).clip(0.0, 1.0)
+    lexical_content = (0.7 * title_sim.values + 0.3 * category_match.values).clip(0.0, 1.0)
+
+    emb_features = candidate_embedding_features(
+        scored["item_id"].astype(int).tolist(),
+        item_store=item_store,
+        profile=embedding_profile,
+    )
+    if not emb_features.empty:
+        scored = scored.merge(emb_features, on="item_id", how="left")
+    else:
+        for col in [
+            "sim_user_embedding",
+            "sim_buy_embedding",
+            "sim_view_embedding",
+            "sim_recent_buys_max",
+            "sim_recent_views_max",
+            "sim_recent_interactions_mean",
+        ]:
+            scored[col] = 0.0
+
+    scored["semantic_content"] = (
+        0.28 * scored["sim_user_embedding"].fillna(0.0)
+        + 0.20 * scored["sim_buy_embedding"].fillna(0.0)
+        + 0.10 * scored["sim_view_embedding"].fillna(0.0)
+        + 0.18 * scored["sim_recent_buys_max"].fillna(0.0)
+        + 0.12 * scored["sim_recent_views_max"].fillna(0.0)
+        + 0.07 * scored["sim_recent_interactions_mean"].fillna(0.0)
+        + 0.05 * scored.get("semantic_similarity", 0.0)
+    ).clip(0.0, 1.0)
+
+    semantic_enabled = (
+        item_store is not None
+        and embedding_profile is not None
+        and (
+            embedding_profile.overall_embedding is not None
+            or embedding_profile.buy_embedding is not None
+            or embedding_profile.view_embedding is not None
+        )
+    )
+    semantic_blend = float(cfg.get("embeddings", {}).get("content_blend_weight", 0.45)) if semantic_enabled else 0.0
+    semantic_blend = min(max(semantic_blend, 0.0), 1.0)
+    scored["C"] = ((1.0 - semantic_blend) * lexical_content + semantic_blend * scored["semantic_content"]).clip(0.0, 1.0)
 
     scored["P"] = scored["price_value"].map(lambda p: _price_fit(float(p), median_price, iqr_price)).clip(0.0, 1.0)
     scored["Q"] = scored["quality_prior"].astype(float).clip(0.0, 1.0)

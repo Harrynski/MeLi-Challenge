@@ -3,7 +3,7 @@
 This repository contains a reproducible Python pipeline to build a personalized 5-item carousel per user:
 
 - **Slot 1:** repurchase propensity using a hierarchical cycle model (user-item -> user-category -> global-category -> global fallback).
-- **Slots 2-5:** discovery recommendations using retrieval + weighted scoring + MMR diversification.
+- **Slots 2-5:** discovery recommendations using heuristic retrieval + semantic embedding expansion + weighted scoring + MMR diversification.
 - **Offline evaluation:** temporal split with metrics for slot 1 and slots 2-5.
 
 ## One-Page Modeling Summary
@@ -33,6 +33,7 @@ Detailed rationale and option-by-option review:
 - `src/io_utils.py` - data loading and catalog feature preparation.
 - `src/slot1.py` - slot-1 modeling logic.
 - `src/discovery.py` - slots 2-5 retrieval/scoring/reranking.
+- `src/embeddings.py` - item embedding artifacts, train-only user embeddings, semantic similarity features.
 - `src/eval.py` - split and metrics.
 - `src/pipeline.py` - end-to-end orchestration.
 - `tests/` - unit and integration tests.
@@ -61,6 +62,33 @@ Outputs:
 
 - `artifacts/recommendations.json`
 - `artifacts/metrics.json`
+- `artifacts/retrieval_metrics.json`
+- `artifacts/item_embeddings.npy`
+- `artifacts/item_embedding_index.json`
+
+To use an API-backed embedding provider, switch `embeddings.provider` to `openai_compatible` and set an API key in the environment:
+
+```bash
+export OPENAI_API_KEY=your_api_key
+python run.py --config configs/default.yaml
+```
+
+Relevant config block:
+
+```yaml
+embeddings:
+  provider: openai_compatible
+  providers:
+    openai_compatible:
+      endpoint_url: https://api.openai.com/v1/embeddings
+      model: text-embedding-3-small
+      dimensions: 0
+      batch_size: 64
+      timeout_seconds: 60.0
+      max_retries: 3
+      retry_backoff_seconds: 1.0
+      api_key_env: OPENAI_API_KEY
+```
 
 ## Run Tests
 
@@ -135,6 +163,7 @@ List of user recommendation objects:
 
 - **Temporal split:** train `< 2025-02-01`, evaluate `2025-02-01` to `2025-03-01`.
 - **Slot 1 threshold:** min `days_since_last_buy >= 3`, select if `p >= 0.55`, else fallback due+freq.
+- **Embeddings:** persisted item embeddings via either local `tfidf_svd` or API-backed `openai_compatible`, train-only recency-weighted user embeddings, semantic top-`250` candidate expansion.
 - **Slots 2-5 score:**
   - `S = 0.20B + 0.60C + 0.15P + 0.10Q + 0.05F`
 - **Diversification:** MMR `lambda=0.75`, max 2 items per category, near-duplicate title filter.
@@ -144,3 +173,5 @@ List of user recommendation objects:
 - Event types used: `buy` and `view`.
 - Catalog format expected: NDJSON (`MLA_150K_2025.json`).
 - User activity format expected: JSON array (`user*_activity.json`).
+- Embedding artifacts are cached under `artifacts/` and reused unless the catalog text recipe or provider settings change.
+- The API provider batches embedding requests, uses env-based auth by default, and keeps using the same local artifact cache after the first successful build.

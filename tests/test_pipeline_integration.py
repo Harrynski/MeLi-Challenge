@@ -50,8 +50,10 @@ class PipelineIntegrationTests(unittest.TestCase):
 
             rec_path = Path(tmp_dir) / "artifacts" / "recommendations.json"
             metrics_path = Path(tmp_dir) / "artifacts" / "metrics.json"
+            retrieval_path = Path(tmp_dir) / "artifacts" / "retrieval_metrics.json"
             self.assertTrue(rec_path.exists())
             self.assertTrue(metrics_path.exists())
+            self.assertTrue(retrieval_path.exists())
 
             recs = json.loads(rec_path.read_text(encoding="utf-8"))
             metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
@@ -65,6 +67,127 @@ class PipelineIntegrationTests(unittest.TestCase):
             self.assertIn("macro", metrics)
             for key in ["slot1_hit@1", "hit@4", "recall@4", "ndcg@4", "ild@4"]:
                 self.assertIn(key, metrics["macro"])
+
+    def test_pipeline_with_embeddings_writes_embedding_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_dir = Path(tmp_dir) / "data"
+            artifacts_dir = Path(tmp_dir) / "artifacts"
+            data_dir.mkdir(parents=True, exist_ok=True)
+
+            catalog_rows = [
+                {
+                    "item_id": 1,
+                    "title": "red apple fresh fruit",
+                    "category_id": 10,
+                    "condition": "new",
+                    "listing_type": "gold_special",
+                    "shipping_type": "drop_off",
+                    "status": "active",
+                    "seller_info": {"seller_reputation": "green"},
+                    "tags": ["fruit"],
+                    "price": {"price": 10.0, "currency_id": "ARS"},
+                    "stats": {"views": {"2024-12": 12}, "buys": {"2024-12": 3}},
+                },
+                {
+                    "item_id": 2,
+                    "title": "green apple organic fruit",
+                    "category_id": 10,
+                    "condition": "new",
+                    "listing_type": "gold_special",
+                    "shipping_type": "drop_off",
+                    "status": "active",
+                    "seller_info": {"seller_reputation": "green"},
+                    "tags": ["fruit", "organic"],
+                    "price": {"price": 11.0, "currency_id": "ARS"},
+                    "stats": {"views": {"2024-12": 9}, "buys": {"2024-12": 2}},
+                },
+                {
+                    "item_id": 3,
+                    "title": "power drill heavy duty",
+                    "category_id": 20,
+                    "condition": "new",
+                    "listing_type": "gold_special",
+                    "shipping_type": "drop_off",
+                    "status": "active",
+                    "seller_info": {"seller_reputation": "green"},
+                    "tags": ["tools"],
+                    "price": {"price": 250.0, "currency_id": "ARS"},
+                    "stats": {"views": {"2024-12": 4}, "buys": {"2024-12": 1}},
+                },
+            ]
+            catalog_path = data_dir / "mini_catalog.json"
+            with catalog_path.open("w", encoding="utf-8") as f:
+                for row in catalog_rows:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+            user_events = [
+                {"date": "2025-01-10", "type": "buy", "item_id": 1},
+                {"date": "2025-01-15", "type": "view", "item_id": 2},
+                {"date": "2025-02-10", "type": "buy", "item_id": 2},
+            ]
+            (data_dir / "user1_activity.json").write_text(json.dumps(user_events), encoding="utf-8")
+
+            cfg_path = Path(tmp_dir) / "embeddings_config.yaml"
+            cfg_path.write_text(
+                "\n".join(
+                    [
+                        "paths:",
+                        f"  data_dir: {data_dir}",
+                        f"  artifacts_dir: {artifacts_dir}",
+                        "  catalog_file: mini_catalog.json",
+                        "  user_glob: user*_activity.json",
+                        "split:",
+                        "  cutoff_date: '2025-02-01'",
+                        "  eval_end_date: '2025-03-01'",
+                        "slot1:",
+                        "  min_days_since_last_buy: 3",
+                        "  min_prob_threshold: 0.55",
+                        "discovery:",
+                        "  w_behavior: 0.20",
+                        "  w_content: 0.60",
+                        "  w_price: 0.15",
+                        "  w_quality: 0.10",
+                        "  w_freshness: 0.05",
+                        "  mmr_lambda: 0.75",
+                        "  max_same_category_in_4: 2",
+                        "  near_duplicate_title_threshold: 0.9",
+                        "  recent_window_days: 14",
+                        "  max_profile_events: 20",
+                        "  max_candidates: 20",
+                        "  per_category_limit: 20",
+                        "  global_quality_fallback: 20",
+                        "embeddings:",
+                        "  enabled: true",
+                        "  provider: tfidf_svd",
+                        "  force_rebuild: true",
+                        "  semantic_top_k: 3",
+                        "  content_blend_weight: 0.45",
+                        "  buy_base_weight: 1.0",
+                        "  view_base_weight: 0.35",
+                        "  buy_decay_days: 45.0",
+                        "  view_decay_days: 21.0",
+                        "  recent_item_top_n: 5",
+                        "  providers:",
+                        "    tfidf_svd:",
+                        "      min_df: 1",
+                        "      max_features: 64",
+                        "      ngram_max: 2",
+                        "      n_components: 4",
+                        "evaluation:",
+                        "  buy_gain: 3.0",
+                        "  view_gain: 1.0",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            run(str(cfg_path))
+
+            self.assertTrue((artifacts_dir / "item_embeddings.npy").exists())
+            self.assertTrue((artifacts_dir / "item_embedding_index.json").exists())
+            self.assertTrue((artifacts_dir / "retrieval_metrics.json").exists())
+            self.assertGreater((artifacts_dir / "item_embeddings.npy").stat().st_size, 0)
+            self.assertGreater((artifacts_dir / "item_embedding_index.json").stat().st_size, 0)
 
 
 if __name__ == "__main__":

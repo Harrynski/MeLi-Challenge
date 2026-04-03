@@ -8,6 +8,18 @@ import numpy as np
 import pandas as pd
 
 
+EMBEDDING_TEXT_RECIPE = [
+    "title",
+    "category_id",
+    "condition",
+    "listing_type",
+    "shipping_type",
+    "seller_info.seller_reputation",
+    "status",
+    "tags",
+]
+
+
 def _normalize_title(text: str) -> str:
     text = (text or "").lower()
     text = re.sub(r"[^a-z0-9\s]+", " ", text)
@@ -25,6 +37,17 @@ def _safe_nested_number(obj: dict, *keys: str, default: float = 0.0) -> float:
         return float(cur)
     except (TypeError, ValueError):
         return default
+
+
+def _safe_nested_text(obj: dict, *keys: str, default: str = "") -> str:
+    cur = obj
+    for key in keys:
+        if not isinstance(cur, dict) or key not in cur:
+            return default
+        cur = cur[key]
+    if cur is None:
+        return default
+    return str(cur).strip()
 
 
 def _sum_monthly(stats_obj: dict, field: str) -> float:
@@ -83,6 +106,42 @@ def load_user_events(path: str, user_id: str) -> pd.DataFrame:
     return df
 
 
+def build_catalog_embedding_text(record: dict) -> str:
+    rec = record if isinstance(record, dict) else {}
+    parts = []
+
+    title = str(rec.get("title", "") or "").strip()
+    category_id = rec.get("category_id")
+    condition = str(rec.get("condition", "") or "").strip()
+    listing_type = str(rec.get("listing_type", "") or "").strip()
+    shipping_type = str(rec.get("shipping_type", "") or "").strip()
+    status = str(rec.get("status", "") or "").strip()
+    seller_reputation = _safe_nested_text(rec, "seller_info", "seller_reputation")
+
+    tags = rec.get("tags", [])
+    tags = tags if isinstance(tags, list) else []
+    tag_text = " ".join(str(tag).strip() for tag in tags if str(tag).strip())
+
+    if title:
+        parts.append(f"title: {title}")
+    if category_id is not None and str(category_id).strip():
+        parts.append(f"category: {category_id}")
+    if condition:
+        parts.append(f"condition: {condition}")
+    if listing_type:
+        parts.append(f"listing_type: {listing_type}")
+    if shipping_type:
+        parts.append(f"shipping_type: {shipping_type}")
+    if seller_reputation:
+        parts.append(f"seller_reputation: {seller_reputation}")
+    if status:
+        parts.append(f"status: {status}")
+    if tag_text:
+        parts.append(f"tags: {tag_text}")
+
+    return "\n".join(parts)
+
+
 def prepare_catalog_features(catalog_df: pd.DataFrame) -> pd.DataFrame:
     df = catalog_df.copy()
 
@@ -91,6 +150,27 @@ def prepare_catalog_features(catalog_df: pd.DataFrame) -> pd.DataFrame:
 
     df["item_id"] = df["item_id"].astype("int64")
     df["category_id"] = df.get("category_id", pd.Series([np.nan] * len(df))).fillna(-1).astype("int64")
+    df["condition"] = df.get("condition", pd.Series([""] * len(df))).fillna("").astype(str)
+    df["listing_type"] = df.get("listing_type", pd.Series([""] * len(df))).fillna("").astype(str)
+    df["shipping_type"] = df.get("shipping_type", pd.Series([""] * len(df))).fillna("").astype(str)
+    df["status"] = df.get("status", pd.Series([""] * len(df))).fillna("").astype(str)
+
+    seller_reputation = []
+    tag_text = []
+    embedding_text = []
+    for rec in catalog_df.to_dict(orient="records"):
+        record = rec if isinstance(rec, dict) else {}
+        reputation = _safe_nested_text(record, "seller_info", "seller_reputation")
+        tags = record.get("tags", [])
+        tags = tags if isinstance(tags, list) else []
+
+        seller_reputation.append(reputation)
+        tag_text.append(" ".join(str(tag).strip() for tag in tags if str(tag).strip()))
+        embedding_text.append(build_catalog_embedding_text(record))
+
+    df["seller_reputation"] = seller_reputation
+    df["tag_text"] = tag_text
+    df["embedding_text"] = embedding_text
 
     df["price_value"] = [
         _safe_nested_number(rec if isinstance(rec, dict) else {}, "price", default=np.nan)
@@ -135,6 +215,13 @@ def prepare_catalog_features(catalog_df: pd.DataFrame) -> pd.DataFrame:
         "title",
         "title_clean",
         "category_id",
+        "condition",
+        "listing_type",
+        "shipping_type",
+        "seller_reputation",
+        "status",
+        "tag_text",
+        "embedding_text",
         "price_value",
         "total_views_6m",
         "total_buys_6m",

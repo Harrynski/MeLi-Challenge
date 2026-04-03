@@ -6,7 +6,8 @@ from pathlib import Path
 import pandas as pd
 
 from src.discovery import build_user_intent, mmr_rerank_topk, retrieve_candidates, score_discovery_candidates
-from src.eval import aggregate_metrics, eval_slot1, eval_slots_2_5, split_train_eval
+from src.embeddings import build_user_embedding_profile, ensure_item_embeddings
+from src.eval import aggregate_metrics, analyze_candidate_pool, eval_slot1, eval_slots_2_5, split_train_eval
 from src.io_utils import load_catalog_ndjson, load_user_events, prepare_catalog_features
 from src.slot1 import build_slot1_stats, score_slot1_candidates, select_slot1
 
@@ -54,6 +55,7 @@ def run(cfg_path: str) -> None:
 
     raw_catalog = load_catalog_ndjson(str(catalog_path))
     catalog_df = prepare_catalog_features(raw_catalog)
+    item_store = ensure_item_embeddings(catalog_df, artifacts_dir=artifacts_dir, cfg=cfg)
 
     user_files = sorted(data_dir.glob(user_glob))
     if not user_files:
@@ -90,6 +92,7 @@ def run(cfg_path: str) -> None:
 
     recommendations = []
     metric_rows = []
+    retrieval_rows = []
 
     for user_id, data in per_user.items():
         user_train = data["train"]
@@ -108,8 +111,30 @@ def run(cfg_path: str) -> None:
         slot1_item = slot1_pick["item_id"]
 
         intent = build_user_intent(user_train, catalog_df, ref_date=ref_date, cfg=cfg)
-        candidates = retrieve_candidates(user_id, user_train, catalog_df, intent, cfg)
-        scored = score_discovery_candidates(candidates, intent, user_train, catalog_df, cfg)
+        embedding_profile = build_user_embedding_profile(
+            user_events_df=user_train,
+            ref_date=ref_date,
+            item_store=item_store,
+            cfg=cfg,
+        )
+        candidates = retrieve_candidates(
+            user_id,
+            user_train,
+            catalog_df,
+            intent,
+            cfg,
+            item_store=item_store,
+            embedding_profile=embedding_profile,
+        )
+        scored = score_discovery_candidates(
+            candidates,
+            intent,
+            user_train,
+            catalog_df,
+            cfg,
+            item_store=item_store,
+            embedding_profile=embedding_profile,
+        )
         reranked = mmr_rerank_topk(scored, catalog_df, k=4, cfg=cfg)
 
         discovery_items = reranked["item_id"].astype(int).tolist() if not reranked.empty else []
@@ -174,11 +199,16 @@ def run(cfg_path: str) -> None:
 
         slot1_metrics = eval_slot1(slot1_item, user_eval)
         slot2_5_metrics = eval_slots_2_5(discovery_items, user_eval, eval_cfg)
+        retrieval_metrics = analyze_candidate_pool(candidates, scored, user_eval)
 
         metric_rows.append({
             "user_id": user_id,
             **slot1_metrics,
             **slot2_5_metrics,
+        })
+        retrieval_rows.append({
+            "user_id": user_id,
+            **retrieval_metrics,
         })
 
     with (artifacts_dir / "recommendations.json").open("w", encoding="utf-8") as f:
@@ -187,3 +217,7 @@ def run(cfg_path: str) -> None:
     metrics_payload = aggregate_metrics(metric_rows)
     with (artifacts_dir / "metrics.json").open("w", encoding="utf-8") as f:
         json.dump(metrics_payload, f, ensure_ascii=False, indent=2)
+
+    retrieval_payload = aggregate_metrics(retrieval_rows)
+    with (artifacts_dir / "retrieval_metrics.json").open("w", encoding="utf-8") as f:
+        json.dump(retrieval_payload, f, ensure_ascii=False, indent=2)

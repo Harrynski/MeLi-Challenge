@@ -101,6 +101,53 @@ def eval_slots_2_5(pred_item_ids: list[int], eval_df: pd.DataFrame, cfg: dict) -
     }
 
 
+def analyze_candidate_pool(candidates_df: pd.DataFrame, scored_df: pd.DataFrame, eval_df: pd.DataFrame) -> dict:
+    relevant = set(eval_df.loc[eval_df["type"].isin(["buy", "view"]), "item_id"].astype(int).tolist())
+    candidate_ids = candidates_df["item_id"].astype(int).tolist() if not candidates_df.empty else []
+    candidate_set = set(candidate_ids)
+    relevant_in_candidates = relevant & candidate_set
+
+    best_rank = None
+    if relevant and not scored_df.empty:
+        ranked_ids = scored_df["item_id"].astype(int).tolist()
+        for idx, item_id in enumerate(ranked_ids, start=1):
+            if item_id in relevant:
+                best_rank = idx
+                break
+
+    semantic_candidate_count = (
+        int(candidates_df["semantic_candidate"].fillna(0).astype(int).sum())
+        if not candidates_df.empty and "semantic_candidate" in candidates_df.columns
+        else 0
+    )
+    heuristic_candidate_count = (
+        int(candidates_df["heuristic_candidate"].fillna(0).astype(int).sum())
+        if not candidates_df.empty and "heuristic_candidate" in candidates_df.columns
+        else 0
+    )
+    semantic_only_count = (
+        int(
+            (
+                (candidates_df["semantic_candidate"].fillna(0).astype(int) == 1)
+                & (candidates_df["heuristic_candidate"].fillna(0).astype(int) == 0)
+            ).sum()
+        )
+        if not candidates_df.empty and {"semantic_candidate", "heuristic_candidate"} <= set(candidates_df.columns)
+        else 0
+    )
+
+    return {
+        "candidate_count": len(candidate_ids),
+        "future_relevant_count": len(relevant),
+        "relevant_in_candidates_count": len(relevant_in_candidates),
+        "candidate_recall": float(len(relevant_in_candidates) / max(1, len(relevant))),
+        "best_future_relevant_rank_pre_rerank": best_rank,
+        "heuristic_candidate_count": heuristic_candidate_count,
+        "semantic_candidate_count": semantic_candidate_count,
+        "semantic_only_candidate_count": semantic_only_count,
+    }
+
+
 def aggregate_metrics(rows: list[dict]) -> dict:
     if not rows:
         return {"per_user": [], "macro": {}}
