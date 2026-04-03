@@ -151,6 +151,24 @@ def _estimate_mu(
     return float(np.clip(mu, params.min_cycle_days, params.max_cycle_days))
 
 
+def _cycle_fit(days_since_last_buy: int, mu_cycle_days: float) -> float:
+    """
+    Score how close the current timing is to the expected repurchase cycle.
+
+    The previous implementation rewarded larger overdue ratios, which pushed
+    very stale one-off items above items that were actually due. This version
+    peaks near the expected cycle and decays as the gap grows in either
+    direction.
+    """
+    mu = max(float(mu_cycle_days), 7.0)
+    gap = abs(float(days_since_last_buy) - mu)
+    return float(np.exp(-gap / mu))
+
+
+def _support_strength(buy_days: int) -> float:
+    return float(min(1.0, np.log1p(max(buy_days, 0)) / np.log(5.0)))
+
+
 def score_slot1_candidates(
     user_id: str,
     user_train_df: pd.DataFrame,
@@ -186,13 +204,13 @@ def score_slot1_candidates(
 
         mu = _estimate_mu(user_id, item_id, category_id, stats, params)
         overdue_ratio = float(days_since / max(mu, 1e-6))
-        log_freq = float(np.log1p(buy_days))
-        recent_buy_boost = float(np.exp(-days_since / 60.0))
-        repeat_conf = float(min(1.0, max(0, buy_days - 1) / 4.0))
+        timing_fit = _cycle_fit(days_since, mu)
+        support_strength = _support_strength(buy_days)
+        recency_decay = float(np.exp(-days_since / 120.0))
 
-        z = 2.2 * (overdue_ratio - 1.0) + 0.8 * log_freq + 0.4 * repeat_conf - 0.6 * recent_buy_boost
+        z = 2.0 * timing_fit + 0.9 * support_strength + 0.2 * recency_decay - 0.4
         prob = _sigmoid(z)
-        due_freq_score = 0.7 * overdue_ratio + 0.3 * log_freq
+        due_freq_score = 0.6 * timing_fit + 0.3 * support_strength + 0.1 * recency_decay
 
         rows.append(
             {
@@ -203,9 +221,9 @@ def score_slot1_candidates(
                 "days_since_last_buy": days_since,
                 "mu_cycle_days": mu,
                 "overdue_ratio": overdue_ratio,
-                "log_freq": log_freq,
-                "recent_buy_boost": recent_buy_boost,
-                "repeat_conf": repeat_conf,
+                "timing_fit": timing_fit,
+                "support_strength": support_strength,
+                "recency_decay": recency_decay,
                 "prob": prob,
                 "due_freq_score": due_freq_score,
             }

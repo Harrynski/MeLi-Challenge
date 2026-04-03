@@ -136,7 +136,7 @@ List of user recommendation objects:
 - **Temporal split:** train `< 2025-02-01`, evaluate `2025-02-01` to `2025-03-01`.
 - **Slot 1 threshold:** min `days_since_last_buy >= 3`, select if `p >= 0.55`, else fallback due+freq.
 - **Slots 2-5 score:**
-  - `S = 0.40B + 0.25C + 0.15P + 0.15Q + 0.05F`
+  - `S = 0.20B + 0.60C + 0.15P + 0.10Q + 0.05F`
 - **Diversification:** MMR `lambda=0.75`, max 2 items per category, near-duplicate title filter.
 
 ## Notes
