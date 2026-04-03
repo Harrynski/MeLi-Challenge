@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual env
+.venv/
+
+# Local macOS files
+.DS_Store
+
+# Generated outputs
+artifacts/
+
+# Challenge assets
+data/
+*.pdf

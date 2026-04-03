@@ -1,0 +1,32 @@
+paths:
+  data_dir: data
+  artifacts_dir: artifacts
+  catalog_file: MLA_150K_2025.json
+  user_glob: user*_activity.json
+
+split:
+  cutoff_date: "2025-02-01"
+  eval_end_date: "2025-03-01"
+
+slot1:
+  min_days_since_last_buy: 3
+  min_prob_threshold: 0.55
+
+discovery:
+  w_behavior: 0.40
+  w_content: 0.25
+  w_price: 0.15
+  w_quality: 0.15
+  w_freshness: 0.05
+  mmr_lambda: 0.75
+  max_same_category_in_4: 2
+  near_duplicate_title_threshold: 0.9
+  recent_window_days: 14
+  max_profile_events: 60
+  max_candidates: 2000
+  per_category_limit: 300
+  global_quality_fallback: 700
+
+evaluation:
+  buy_gain: 3.0
+  view_gain: 1.0
