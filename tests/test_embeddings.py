@@ -8,10 +8,17 @@ from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError
 
+import numpy as np
 import pandas as pd
 
 from src.discovery import build_user_intent, retrieve_candidates
-from src.embeddings import build_user_embedding_profile, candidate_embedding_features, ensure_item_embeddings
+from src.embeddings import (
+    _canonical_provider_name,
+    _sentence_transformers_provider_settings,
+    build_user_embedding_profile,
+    candidate_embedding_features,
+    ensure_item_embeddings,
+)
 from src.io_utils import prepare_catalog_features
 
 
@@ -27,6 +34,66 @@ class _FakeHTTPResponse:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         return None
+
+
+class _FakeSentenceTransformer:
+    init_calls: list[dict] = []
+    encode_calls: list[dict] = []
+
+    def __init__(self, model_name: str, device=None, local_files_only: bool = False) -> None:
+        self.model_name = model_name
+        self.device = device
+        self.local_files_only = local_files_only
+        type(self).init_calls.append(
+            {
+                "model_name": model_name,
+                "device": device,
+                "local_files_only": local_files_only,
+            }
+        )
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.init_calls = []
+        cls.encode_calls = []
+
+    def encode(
+        self,
+        texts,
+        batch_size: int = 32,
+        convert_to_numpy: bool = True,
+        normalize_embeddings: bool = False,
+        show_progress_bar: bool = False,
+    ):
+        type(self).encode_calls.append(
+            {
+                "batch_size": batch_size,
+                "convert_to_numpy": convert_to_numpy,
+                "normalize_embeddings": normalize_embeddings,
+                "show_progress_bar": show_progress_bar,
+                "text_count": len(texts),
+            }
+        )
+        rows = []
+        model_bias = float((sum(ord(ch) for ch in self.model_name) % 17) + 1)
+        for text in texts:
+            text = str(text).lower()
+            rows.append(
+                [
+                    float(len(text)),
+                    float(text.count("apple")),
+                    float(text.count("drill")),
+                    float((sum(ord(ch) for ch in text) % 101) + model_bias),
+                ]
+            )
+        matrix = np.asarray(rows, dtype=np.float32)
+        if normalize_embeddings:
+            norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+            norms = np.where(norms > 0, norms, 1.0)
+            matrix = matrix / norms
+        if convert_to_numpy:
+            return matrix
+        return matrix.tolist()
 
 
 class EmbeddingsTests(unittest.TestCase):
@@ -105,6 +172,18 @@ class EmbeddingsTests(unittest.TestCase):
             },
         }
 
+    def test_sentence_transformers_provider_alias_resolution(self) -> None:
+        self.assertEqual(_canonical_provider_name("sentence_transformers"), "sentence_transformers")
+        self.assertEqual(_canonical_provider_name("sentence-transformers"), "sentence_transformers")
+
+    def test_sentence_transformers_provider_settings_defaults(self) -> None:
+        settings = _sentence_transformers_provider_settings({"embeddings": {"providers": {}}})
+        self.assertEqual(settings["model"], "intfloat/multilingual-e5-small")
+        self.assertEqual(settings["batch_size"], 64)
+        self.assertEqual(settings["device"], "cpu")
+        self.assertTrue(settings["normalize_embeddings"])
+        self.assertFalse(settings["local_files_only"])
+
     def test_embedding_artifacts_preserve_row_to_item_alignment(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             store = ensure_item_embeddings(self.catalog, tmp_dir, self.cfg)
@@ -172,6 +251,98 @@ class EmbeddingsTests(unittest.TestCase):
             apple_neighbor = cands[cands["item_id"] == 2].iloc[0]
             self.assertEqual(int(apple_neighbor["heuristic_candidate"]), 1)
             self.assertEqual(int(apple_neighbor["semantic_candidate"]), 1)
+
+    def test_sentence_transformers_provider_builds_and_reuses_cache(self) -> None:
+        _FakeSentenceTransformer.reset()
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch(
+            "src.embeddings.SentenceTransformer",
+            _FakeSentenceTransformer,
+        ):
+            cfg = copy.deepcopy(self.cfg)
+            cfg["embeddings"]["provider"] = "sentence_transformers"
+            cfg["embeddings"]["providers"]["sentence_transformers"] = {
+                "model": "intfloat/multilingual-e5-small",
+                "batch_size": 2,
+                "device": "cpu",
+                "normalize_embeddings": True,
+                "local_files_only": True,
+            }
+
+            store = ensure_item_embeddings(self.catalog, tmp_dir, cfg)
+            self.assertEqual(store.metadata["provider"], "sentence_transformers")
+            self.assertEqual(store.metadata["model_name"], "intfloat/multilingual-e5-small")
+            self.assertEqual(int(store.metadata["embedding_dimension"]), 4)
+            self.assertEqual(len(_FakeSentenceTransformer.init_calls), 1)
+            self.assertEqual(_FakeSentenceTransformer.encode_calls[0]["text_count"], len(self.catalog))
+
+            cached_cfg = copy.deepcopy(cfg)
+            cached_cfg["embeddings"]["force_rebuild"] = False
+            reloaded = ensure_item_embeddings(self.catalog, tmp_dir, cached_cfg)
+            self.assertEqual(reloaded.item_ids.tolist(), store.item_ids.tolist())
+            self.assertEqual(len(_FakeSentenceTransformer.init_calls), 1)
+
+    def test_sentence_transformers_provider_cache_invalidates_on_model_change(self) -> None:
+        _FakeSentenceTransformer.reset()
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch(
+            "src.embeddings.SentenceTransformer",
+            _FakeSentenceTransformer,
+        ):
+            cfg = copy.deepcopy(self.cfg)
+            cfg["embeddings"]["provider"] = "sentence_transformers"
+            cfg["embeddings"]["providers"]["sentence_transformers"] = {
+                "model": "intfloat/multilingual-e5-small",
+                "batch_size": 2,
+                "device": "cpu",
+            }
+            cfg["embeddings"]["force_rebuild"] = True
+            ensure_item_embeddings(self.catalog, tmp_dir, cfg)
+
+            rebuilt_cfg = copy.deepcopy(cfg)
+            rebuilt_cfg["embeddings"]["force_rebuild"] = False
+            rebuilt_cfg["embeddings"]["providers"]["sentence_transformers"]["model"] = "intfloat/multilingual-e5-base"
+            ensure_item_embeddings(self.catalog, tmp_dir, rebuilt_cfg)
+
+            self.assertEqual(len(_FakeSentenceTransformer.init_calls), 2)
+            self.assertEqual(_FakeSentenceTransformer.init_calls[1]["model_name"], "intfloat/multilingual-e5-base")
+
+    def test_sentence_transformers_provider_missing_dependency_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch("src.embeddings.SentenceTransformer", None):
+            cfg = copy.deepcopy(self.cfg)
+            cfg["embeddings"]["provider"] = "sentence_transformers"
+            cfg["embeddings"]["providers"]["sentence_transformers"] = {}
+
+            with self.assertRaisesRegex(RuntimeError, "sentence-transformers"):
+                ensure_item_embeddings(self.catalog, tmp_dir, cfg)
+
+    def test_sentence_transformers_profile_and_candidate_features_work(self) -> None:
+        _FakeSentenceTransformer.reset()
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch(
+            "src.embeddings.SentenceTransformer",
+            _FakeSentenceTransformer,
+        ):
+            cfg = copy.deepcopy(self.cfg)
+            cfg["embeddings"]["provider"] = "sentence_transformers"
+            cfg["embeddings"]["providers"]["sentence_transformers"] = {
+                "model": "intfloat/multilingual-e5-small",
+                "batch_size": 2,
+                "device": "cpu",
+            }
+            store = ensure_item_embeddings(self.catalog, tmp_dir, cfg)
+
+            train = pd.DataFrame(
+                [
+                    {"user_id": "user1", "date": "2025-01-10", "type": "buy", "item_id": 1},
+                    {"user_id": "user1", "date": "2025-01-15", "type": "view", "item_id": 2},
+                ]
+            )
+            ref_date = pd.Timestamp("2025-02-01")
+            profile = build_user_embedding_profile(train, ref_date, store, cfg)
+            feats = candidate_embedding_features([2, 3], store, profile).set_index("item_id")
+
+            self.assertIsNotNone(profile)
+            self.assertIsNotNone(profile.overall_embedding)
+            self.assertGreater(float(feats.loc[2, "sim_user_embedding"]), 0.0)
+            self.assertGreater(float(feats.loc[2, "sim_recent_interactions_mean"]), 0.0)
 
     def test_openai_compatible_provider_batches_requests_and_reuses_cache(self) -> None:
         env_name = "TEST_EMBEDDING_API_KEY"

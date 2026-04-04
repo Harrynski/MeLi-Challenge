@@ -8,6 +8,7 @@ This module provides three things:
 1) Item embeddings + artifact caching
    - Builds a dense embedding matrix for catalog items using one of:
        - `tfidf_svd` (local, deterministic baseline)
+       - `sentence_transformers` (local dense model via SentenceTransformers)
        - `openai_compatible` (API-backed embeddings via an OpenAI-compatible endpoint)
    - Persists artifacts under `artifacts/`:
        - `item_embeddings.npy` (row-normalized float32 vectors)
@@ -39,6 +40,11 @@ import numpy as np
 import pandas as pd
 from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
+
+try:
+    from sentence_transformers import SentenceTransformer
+except ImportError:  # pragma: no cover - exercised via dependency error path
+    SentenceTransformer = None
 
 from src.io_utils import EMBEDDING_TEXT_RECIPE
 from src.slot1 import _dedupe_buy_same_day
@@ -180,6 +186,8 @@ def _canonical_provider_name(provider: str | None) -> str:
         "openai": "openai_compatible",
         "openai_api": "openai_compatible",
         "openai_compatible": "openai_compatible",
+        "sentence-transformers": "sentence_transformers",
+        "sentence_transformers": "sentence_transformers",
         "tfidf": "tfidf_svd",
         "tfidf_svd": "tfidf_svd",
     }
@@ -230,11 +238,26 @@ def _openai_provider_settings(cfg: dict) -> dict:
     }
 
 
+def _sentence_transformers_provider_settings(cfg: dict) -> dict:
+    """Read SentenceTransformers provider settings from config, applying defaults."""
+    provider_cfg = cfg.get("embeddings", {}).get("providers", {}).get("sentence_transformers", {})
+    return {
+        "model": str(provider_cfg.get("model", "intfloat/multilingual-e5-small")).strip()
+        or "intfloat/multilingual-e5-small",
+        "batch_size": max(1, int(provider_cfg.get("batch_size", 64))),
+        "device": str(provider_cfg.get("device", "cpu")).strip() or "cpu",
+        "normalize_embeddings": bool(provider_cfg.get("normalize_embeddings", True)),
+        "local_files_only": bool(provider_cfg.get("local_files_only", False)),
+    }
+
+
 def _current_provider_settings(cfg: dict, provider: str) -> dict:
     """Return the effective provider settings for metadata/caching checks."""
     provider_name = _canonical_provider_name(provider)
     if provider_name == "tfidf_svd":
         return _tfidf_provider_settings(cfg)
+    if provider_name == "sentence_transformers":
+        return _sentence_transformers_provider_settings(cfg)
     if provider_name == "openai_compatible":
         return _openai_provider_settings(cfg)
     return {}
@@ -504,6 +527,55 @@ def _post_json_with_retries(
     raise RuntimeError("Embedding API request failed after all retries")
 
 
+def _build_sentence_transformers_embeddings(catalog_df: pd.DataFrame, cfg: dict) -> tuple[np.ndarray, dict]:
+    """
+    Build local dense embeddings via SentenceTransformers.
+
+    We encode catalog text as documents (`passage:` prefix) so models like multilingual-e5
+    receive their expected document-style input even though user vectors are later aggregated
+    directly from item vectors.
+    """
+    if SentenceTransformer is None:
+        raise RuntimeError(
+            "embeddings.provider=sentence_transformers requires the 'sentence-transformers' package. "
+            "Install the updated requirements and rerun the pipeline."
+        )
+
+    provider_settings = _sentence_transformers_provider_settings(cfg)
+    model_name = str(provider_settings["model"])
+    batch_size = int(provider_settings["batch_size"])
+    device = str(provider_settings["device"])
+    normalize_embeddings = bool(provider_settings["normalize_embeddings"])
+    local_files_only = bool(provider_settings["local_files_only"])
+
+    model = SentenceTransformer(
+        model_name,
+        device=device,
+        local_files_only=local_files_only,
+    )
+
+    texts = [f"passage: {text}" for text in _safe_embedding_texts(catalog_df)]
+    matrix = model.encode(
+        texts,
+        batch_size=batch_size,
+        convert_to_numpy=True,
+        normalize_embeddings=normalize_embeddings,
+        show_progress_bar=False,
+    )
+    matrix = np.asarray(matrix, dtype=np.float32)
+    if matrix.ndim != 2 or matrix.shape[0] != len(texts):
+        raise RuntimeError(
+            "SentenceTransformers returned a malformed embedding matrix "
+            f"(received {matrix.shape}, expected ({len(texts)}, dim))."
+        )
+
+    return _normalize_rows(matrix), {
+        "provider": "sentence_transformers",
+        "model_name": model_name,
+        "provider_settings": provider_settings,
+    }
+
+
 def _build_openai_compatible_embeddings(catalog_df: pd.DataFrame, cfg: dict) -> tuple[np.ndarray, dict]:
     """
     Build embeddings via an OpenAI-compatible `/v1/embeddings` endpoint.
@@ -665,12 +737,14 @@ def _build_embeddings_for_provider_with_artifacts(
     provider = _canonical_provider_name(cfg.get("embeddings", {}).get("provider", "tfidf_svd"))
     if provider == "tfidf_svd":
         return _build_tfidf_svd_embeddings(catalog_df, cfg)
+    if provider == "sentence_transformers":
+        return _build_sentence_transformers_embeddings(catalog_df, cfg)
     if provider == "openai_compatible":
         return _build_openai_compatible_embeddings_with_artifacts(catalog_df, cfg, artifacts_path)
 
     raise ValueError(
         f"Unsupported embedding provider '{provider}'. "
-        "Current implementation supports 'tfidf_svd' and 'openai_compatible'."
+        "Current implementation supports 'tfidf_svd', 'sentence_transformers', and 'openai_compatible'."
     )
 
 

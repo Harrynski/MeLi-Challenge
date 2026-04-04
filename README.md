@@ -29,6 +29,7 @@ Detailed rationale and option-by-option review:
 
 - `run.py` - CLI entrypoint.
 - `configs/default.yaml` - default configuration.
+- `configs/e5_local.yaml` - local dense embedding experiment for slots 2-5.
 - `configs/logistic.yaml` - logistic slot-1 baseline configuration.
 - `configs/catboost.yaml` - CatBoost slot-1 configuration.
 - `src/io_utils.py` - data loading and catalog feature preparation.
@@ -103,7 +104,35 @@ Outputs:
 - `artifacts/item_embeddings.npy`
 - `artifacts/item_embedding_index.json`
 
-For a reviewer-friendly API-backed embedding provider, use the Gemini free-tier config. It uses Google's OpenAI-compatible embeddings endpoint, so it works with the existing code path without requiring an OpenAI account:
+For the recommended next discovery experiment path, use the local dense embedding config:
+
+```bash
+. .venv/bin/activate
+python run.py --config configs/e5_local.yaml
+```
+
+This keeps the current retrieval/scoring/MMR pipeline intact while swapping the semantic provider to a reproducible local model (`sentence_transformers` with `intfloat/multilingual-e5-small`). It avoids API quotas, works without an API key, and is now the preferred benchmark path when we want to improve slots 2-5 retrieval quality over the `tfidf_svd` baseline.
+
+The first `e5_local` run downloads model weights from Hugging Face into the user cache. After that, reruns can reuse both the model cache and the repo embedding artifacts.
+
+Equivalent config block:
+
+```yaml
+embeddings:
+  provider: sentence_transformers
+  scope: full_catalog
+  semantic_top_k: 250
+  content_blend_weight: 0.45
+  providers:
+    sentence_transformers:
+      model: intfloat/multilingual-e5-small
+      batch_size: 64
+      device: cpu
+      normalize_embeddings: true
+      local_files_only: false
+```
+
+For API-backed comparison runs, use the Gemini free-tier config. It uses Google's OpenAI-compatible embeddings endpoint, so it works with the existing code path without requiring an OpenAI account:
 
 ```bash
 cp .env.example .env
@@ -148,7 +177,14 @@ The Gemini config also sets `embeddings.scope: train_candidate_union`, which mea
 
 API-backed embedding builds now checkpoint progress batch-by-batch in the artifacts directory. If a run stops mid-build because of quota/rate limits, rerunning with the same config resumes from the saved partial progress instead of starting over.
 
-Current operational limitation: the full `train_candidate_union` scope is about `7,137` items on this dataset, which is still large enough to hit Gemini AI Studio free-tier quota windows during the first build. The resumable checkpointing makes this survivable, but the first full build may still require multiple reruns across quota resets.
+Current operational limitation: the full `train_candidate_union` scope is about `7,137` items on this dataset, which is still large enough to hit Gemini AI Studio free-tier quota windows during the first build. The resumable checkpointing makes this survivable, but the first full build may still require multiple reruns across quota resets. That is why the local dense config above is the main path for discovery-quality benchmarking, while Gemini remains useful as an optional provider comparison.
+
+Current benchmark status on April 4, 2026:
+
+- TF-IDF baseline `configs/default.yaml` (`20260404T185403Z`): `candidate_recall=0.2268`, `best_future_relevant_rank_pre_rerank=485.5`, `hit@4=0.2`, `recall@4=0.0111`, `ndcg@4=0.0148`, `ild@4=0.9330`
+- Local dense `configs/e5_local.yaml` (`20260404T223715Z`): `candidate_recall=0.2268`, `best_future_relevant_rank_pre_rerank=464.75`, `hit@4=0.0`, `recall@4=0.0`, `ndcg@4=0.0`, `ild@4=0.9639`
+- Interpretation: the first dense run slightly improved the best pre-rerank relevant rank, but it did not improve candidate recall and it materially hurt final ranking quality, so `tfidf_svd` should remain the default provider for now.
+- Next tuning pass should stay focused on `semantic_top_k` and `content_blend_weight` before considering any slots 2-5 reranker work.
 
 ## Run Tests
 
