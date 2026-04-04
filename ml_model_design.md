@@ -25,6 +25,7 @@ Current follow-up opportunities, if a future agent is continuing from here:
 - decide when to remove the legacy `slot1_supervised` config alias after downstream docs/callers no longer depend on it,
 - test broader slot-1 candidate pools beyond repeat-only without breaking the precision-oriented evaluation mindset,
 - extend the same disciplined temporal protocol to discovery rerankers only after candidate recall and feature tables are stable.
+- for API-backed discovery embeddings, note that the repo now supports `embeddings.scope: train_candidate_union`, `scope_max_items`, and resumable batch checkpoints for partial progress recovery.
 
 If this design brief conflicts with the current code, the current code plus `README.md` and `agent.md` should be treated as the latest truth.
 
@@ -392,6 +393,21 @@ Metrics to add for analysis:
 This evaluation should be kept separate from the final carousel metrics so the team can distinguish retrieval improvements from reranking improvements.
 
 If API-based embeddings are considered, this evaluation step is the gatekeeper. The implementation agent should not adopt an external provider because it is fashionable or convenient; it should only be adopted if it wins on retrieval quality enough to justify the dependency.
+
+### 5.9 Current Gemini experiment status
+
+The repo now has a practical Gemini AI Studio path, but the first findings are mixed:
+
+- a small smoke-test config capped the train-candidate-union embedding scope to `1000` items and completed successfully,
+- that completed run proved the OpenAI-compatible Gemini integration, local artifact caching, and resumable partial-batch checkpointing work,
+- however, the resulting discovery quality was not usable (`hit@4=0.0`, `recall@4=0.0`, `ndcg@4=0.0`, `candidate_recall=0.0`), so that cap is too small for a fair quality benchmark,
+- the uncapped train-candidate-union scope is about `7,137` items on this dataset and still tends to hit Gemini free-tier quota windows during the first build.
+
+Design implication:
+
+- small-scope Gemini runs are good for validating infrastructure,
+- they are not yet evidence that Gemini embeddings improve discovery quality here,
+- the next meaningful comparison should increase the scoped item budget gradually while preserving resumability and comparing against the same scoped `tfidf_svd` baseline.
 
 ## 6. Slot-1 supervised learning plan
 
@@ -994,6 +1010,7 @@ Mitigation:
 - measure retrieval recall directly,
 - compare TF-IDF lexical retrieval vs dense embeddings,
 - do not assume embeddings help without evidence.
+- avoid reading too much into tiny-scope free-tier smoke tests; a very small embedding scope can fail by excluding relevant items before semantic quality even has a chance to matter.
 
 ### 14.5 Overfitting to a single cutoff
 

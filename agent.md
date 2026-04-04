@@ -184,3 +184,25 @@ The slot-1 model report records:
 - add calibrated uncertainty for slot-1 propensity,
 - add side-by-side automated model comparison artifact (heuristic vs logistic vs CatBoost deltas),
 - replace lexical title matching with embedding retrieval when scale requires it.
+
+## 9) API Embedding Findings and Problems
+
+Recent discovery-embedding work added a reviewer-friendly Gemini path via OpenAI-compatible embeddings plus resumable batch checkpointing.
+
+Findings:
+
+- the repo can now build and cache API-backed item embeddings without relying on OpenAI-specific auth or SDKs,
+- the first Gemini smoke test completed successfully on a deterministic `train_candidate_union` subset capped to `1000` items,
+- that run (`20260404T170310Z`) confirmed the provider wiring, artifact persistence, and checkpoint/resume flow all work end to end.
+
+Problems observed:
+
+- the `1000`-item capped subset was too aggressive for discovery quality and produced `hit@4=0.0`, `recall@4=0.0`, `ndcg@4=0.0`, and `candidate_recall=0.0`,
+- the uncapped `train_candidate_union` scope is about `7,137` items on this dataset, which is still large enough to hit Gemini AI Studio free-tier quota windows during the first build,
+- this means Gemini free tier is currently viable for smoke tests and resumable background builds, but not yet a painless one-shot benchmark path.
+
+Practical implication:
+
+- keep `tfidf_svd` as the stable regression guardrail,
+- treat `configs/gemini_free_small.yaml` as a connectivity/progress check,
+- use the full Gemini scope only when we are comfortable resuming across quota windows or after reducing the candidate universe more carefully.

@@ -27,6 +27,7 @@ This module provides three things:
 import hashlib
 import json
 import os
+import re
 import time
 import warnings
 from dataclasses import dataclass
@@ -41,6 +42,9 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 
 from src.io_utils import EMBEDDING_TEXT_RECIPE
 from src.slot1 import _dedupe_buy_same_day
+
+PARTIAL_EMBEDDING_MATRIX_FILENAME = "item_embeddings.partial.npy"
+PARTIAL_EMBEDDING_META_FILENAME = "item_embedding_partial.json"
 
 
 def _normalize_rows(matrix: np.ndarray) -> np.ndarray:
@@ -335,6 +339,122 @@ def _parse_api_error(body: bytes) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _parse_retry_after_seconds(body: bytes) -> float | None:
+    """Extract provider-suggested retry delay in seconds from an API error payload if available."""
+    message = _parse_api_error(body)
+    match = re.search(r"retry in\s+([0-9]+(?:\.[0-9]+)?)s", message, flags=re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        return max(0.0, float(match.group(1)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _partial_embedding_paths(artifacts_path: Path) -> tuple[Path, Path]:
+    """Return the partial matrix + metadata paths used for resumable API embedding builds."""
+    return (
+        artifacts_path / PARTIAL_EMBEDDING_MATRIX_FILENAME,
+        artifacts_path / PARTIAL_EMBEDDING_META_FILENAME,
+    )
+
+
+def _clear_partial_embedding_checkpoint(artifacts_path: Path) -> None:
+    """Remove any partial embedding checkpoint files for a fresh rebuild or after successful finalize."""
+    matrix_path, meta_path = _partial_embedding_paths(artifacts_path)
+    for path in (matrix_path, meta_path):
+        try:
+            if path.exists():
+                path.unlink()
+        except FileNotFoundError:
+            continue
+
+
+def _partial_checkpoint_payload(
+    *,
+    catalog_df: pd.DataFrame,
+    provider_settings: dict,
+    model_name: str,
+    completed_rows: int,
+    embedding_dimension: int | None,
+) -> dict:
+    """Build the metadata payload persisted alongside partial API embedding batches."""
+    ordered_item_ids = catalog_df["item_id"].astype("int64").tolist()
+    return {
+        "provider": "openai_compatible",
+        "model_name": model_name,
+        "provider_settings": provider_settings,
+        "catalog_signature": _catalog_signature(catalog_df),
+        "source_text_recipe": list(EMBEDDING_TEXT_RECIPE),
+        "item_ids": ordered_item_ids,
+        "item_count": int(len(ordered_item_ids)),
+        "completed_rows": int(completed_rows),
+        "embedding_dimension": int(embedding_dimension) if embedding_dimension is not None else None,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _load_partial_embedding_checkpoint(
+    artifacts_path: Path,
+    catalog_df: pd.DataFrame,
+    provider_settings: dict,
+    model_name: str,
+) -> dict | None:
+    """Load resumable API embedding progress if it matches the current catalog and provider settings."""
+    matrix_path, meta_path = _partial_embedding_paths(artifacts_path)
+    if not matrix_path.exists() or not meta_path.exists():
+        return None
+
+    try:
+        payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    current_item_ids = catalog_df["item_id"].astype("int64").tolist()
+    if payload.get("provider") != "openai_compatible":
+        return None
+    if payload.get("model_name") != model_name:
+        return None
+    if payload.get("provider_settings") != provider_settings:
+        return None
+    if payload.get("catalog_signature") != _catalog_signature(catalog_df):
+        return None
+    if payload.get("source_text_recipe") != list(EMBEDDING_TEXT_RECIPE):
+        return None
+    if payload.get("item_ids") != current_item_ids:
+        return None
+
+    item_count = int(payload.get("item_count", 0))
+    completed_rows = int(payload.get("completed_rows", 0))
+    embedding_dimension = payload.get("embedding_dimension")
+    if item_count != len(current_item_ids):
+        return None
+    if completed_rows < 0 or completed_rows > item_count:
+        return None
+    if completed_rows > 0 and (embedding_dimension is None or int(embedding_dimension) <= 0):
+        return None
+
+    if embedding_dimension is not None:
+        try:
+            matrix = np.load(matrix_path, mmap_mode="r")
+        except Exception:
+            return None
+        expected_shape = (item_count, int(embedding_dimension))
+        if tuple(matrix.shape) != expected_shape:
+            return None
+
+    return payload
+
+
+def _write_partial_embedding_checkpoint(
+    artifacts_path: Path,
+    payload: dict,
+) -> None:
+    """Persist partial embedding progress metadata atomically enough for local resumable runs."""
+    _, meta_path = _partial_embedding_paths(artifacts_path)
+    meta_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def _post_json_with_retries(
     endpoint_url: str,
     payload: dict,
@@ -363,7 +483,11 @@ def _post_json_with_retries(
         except error.HTTPError as exc:
             body = exc.read()
             if exc.code in retriable_codes and attempt < max_retries:
-                time.sleep(retry_backoff_seconds * (2**attempt))
+                sleep_seconds = retry_backoff_seconds * (2**attempt)
+                retry_after_seconds = _parse_retry_after_seconds(body)
+                if retry_after_seconds is not None:
+                    sleep_seconds = max(sleep_seconds, retry_after_seconds)
+                time.sleep(sleep_seconds)
                 continue
             raise RuntimeError(f"Embedding API request failed with HTTP {exc.code}: {_parse_api_error(body)}") from exc
         except error.URLError as exc:
@@ -386,6 +510,20 @@ def _build_openai_compatible_embeddings(catalog_df: pd.DataFrame, cfg: dict) -> 
 
     The response is expected to contain `data=[{index, embedding}, ...]`.
     """
+    raise RuntimeError("Internal error: use _build_openai_compatible_embeddings_with_artifacts")
+
+
+def _build_openai_compatible_embeddings_with_artifacts(
+    catalog_df: pd.DataFrame,
+    cfg: dict,
+    artifacts_path: Path,
+) -> tuple[np.ndarray, dict]:
+    """
+    Build embeddings via an OpenAI-compatible `/v1/embeddings` endpoint.
+
+    Progress is checkpointed batch-by-batch under `artifacts_path` so failed runs can resume later.
+    The response is expected to contain `data=[{index, embedding}, ...]`.
+    """
     provider_cfg = cfg.get("embeddings", {}).get("providers", {}).get("openai_compatible", {})
     provider_settings = _openai_provider_settings(cfg)
     api_key = _resolve_api_key(provider_settings, provider_cfg)
@@ -404,9 +542,25 @@ def _build_openai_compatible_embeddings(catalog_df: pd.DataFrame, cfg: dict) -> 
     }
 
     texts = _safe_embedding_texts(catalog_df)
-    rows: list[list[float]] = []
+    matrix_path, _ = _partial_embedding_paths(artifacts_path)
+    checkpoint = _load_partial_embedding_checkpoint(
+        artifacts_path=artifacts_path,
+        catalog_df=catalog_df,
+        provider_settings=provider_settings,
+        model_name=model_name,
+    )
+    completed_rows = int(checkpoint.get("completed_rows", 0)) if checkpoint else 0
+    embedding_dimension = int(checkpoint["embedding_dimension"]) if checkpoint and checkpoint.get("embedding_dimension") else None
+    matrix_mmap: np.memmap | None = None
+    if completed_rows > 0 and embedding_dimension is not None:
+        matrix_mmap = np.lib.format.open_memmap(
+            matrix_path,
+            mode="r+",
+            dtype=np.float32,
+            shape=(len(texts), embedding_dimension),
+        )
 
-    for start in range(0, len(texts), batch_size):
+    for start in range(completed_rows, len(texts), batch_size):
         batch = texts[start : start + batch_size]
         payload = {
             "input": batch,
@@ -436,12 +590,51 @@ def _build_openai_compatible_embeddings(catalog_df: pd.DataFrame, cfg: dict) -> 
             enumerate(data),
             key=lambda pair: int(pair[1].get("index", pair[0])) if isinstance(pair[1], dict) else pair[0],
         )
+        batch_rows: list[list[float]] = []
         for _, row in ordered:
             if not isinstance(row, dict) or "embedding" not in row:
                 raise RuntimeError("Embedding API response is missing an `embedding` field")
-            rows.append(row["embedding"])
+            batch_rows.append(row["embedding"])
 
-    matrix = np.asarray(rows, dtype=np.float32)
+        batch_matrix = np.asarray(batch_rows, dtype=np.float32)
+        if batch_matrix.ndim != 2 or batch_matrix.shape[0] != len(batch):
+            raise RuntimeError(
+                "Embedding API returned a malformed batch shape "
+                f"(received {batch_matrix.shape}, expected ({len(batch)}, dim))."
+            )
+
+        if matrix_mmap is None:
+            embedding_dimension = int(batch_matrix.shape[1])
+            matrix_mmap = np.lib.format.open_memmap(
+                matrix_path,
+                mode="w+",
+                dtype=np.float32,
+                shape=(len(texts), embedding_dimension),
+            )
+        elif int(batch_matrix.shape[1]) != int(matrix_mmap.shape[1]):
+            raise RuntimeError(
+                "Embedding API returned inconsistent vector dimensions across batches "
+                f"({batch_matrix.shape[1]} vs {matrix_mmap.shape[1]})."
+            )
+
+        end = start + len(batch)
+        matrix_mmap[start:end] = batch_matrix
+        matrix_mmap.flush()
+        _write_partial_embedding_checkpoint(
+            artifacts_path=artifacts_path,
+            payload=_partial_checkpoint_payload(
+                catalog_df=catalog_df,
+                provider_settings=provider_settings,
+                model_name=model_name,
+                completed_rows=end,
+                embedding_dimension=int(matrix_mmap.shape[1]),
+            ),
+        )
+
+    if matrix_mmap is None:
+        raise RuntimeError("Embedding API did not return any embedding vectors")
+
+    matrix = np.asarray(matrix_mmap, dtype=np.float32)
     if matrix.ndim != 2 or matrix.shape[0] != len(texts):
         raise RuntimeError(
             "Embedding API returned vectors with an inconsistent shape "
@@ -460,11 +653,20 @@ def _build_openai_compatible_embeddings(catalog_df: pd.DataFrame, cfg: dict) -> 
 
 def _build_embeddings_for_provider(catalog_df: pd.DataFrame, cfg: dict) -> tuple[np.ndarray, dict]:
     """Dispatch embedding building based on configured provider name."""
+    raise RuntimeError("Internal error: use _build_embeddings_for_provider_with_artifacts")
+
+
+def _build_embeddings_for_provider_with_artifacts(
+    catalog_df: pd.DataFrame,
+    cfg: dict,
+    artifacts_path: Path,
+) -> tuple[np.ndarray, dict]:
+    """Dispatch embedding building based on configured provider name."""
     provider = _canonical_provider_name(cfg.get("embeddings", {}).get("provider", "tfidf_svd"))
     if provider == "tfidf_svd":
         return _build_tfidf_svd_embeddings(catalog_df, cfg)
     if provider == "openai_compatible":
-        return _build_openai_compatible_embeddings(catalog_df, cfg)
+        return _build_openai_compatible_embeddings_with_artifacts(catalog_df, cfg, artifacts_path)
 
     raise ValueError(
         f"Unsupported embedding provider '{provider}'. "
@@ -525,6 +727,8 @@ def ensure_item_embeddings(catalog_df: pd.DataFrame, artifacts_dir: str | Path, 
     current_provider_settings = _current_provider_settings(cfg, provider)
 
     force_rebuild = bool(emb_cfg.get("force_rebuild", False))
+    if force_rebuild:
+        _clear_partial_embedding_checkpoint(artifacts_path)
     if not force_rebuild:
         existing = _load_item_embedding_store(artifacts_path)
         if existing is not None:
@@ -536,8 +740,8 @@ def ensure_item_embeddings(catalog_df: pd.DataFrame, artifacts_dir: str | Path, 
             if same_provider and same_signature and same_recipe and same_provider_settings:
                 return existing
 
-    ordered_catalog = catalog_df.drop_duplicates(subset=["item_id"]).reset_index(drop=True)
-    embeddings, provider_meta = _build_embeddings_for_provider(ordered_catalog, cfg)
+    ordered_catalog = catalog_df.drop_duplicates(subset=["item_id"]).sort_values("item_id").reset_index(drop=True)
+    embeddings, provider_meta = _build_embeddings_for_provider_with_artifacts(ordered_catalog, cfg, artifacts_path)
 
     metadata = {
         **provider_meta,
@@ -554,6 +758,7 @@ def ensure_item_embeddings(catalog_df: pd.DataFrame, artifacts_dir: str | Path, 
         json.dumps(payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    _clear_partial_embedding_checkpoint(artifacts_path)
 
     return ItemEmbeddingStore(
         item_ids=ordered_catalog["item_id"].astype("int64").to_numpy(),

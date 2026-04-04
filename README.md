@@ -76,7 +76,7 @@ Run CatBoost slot-1 with the dedicated config:
 python run.py --config configs/catboost.yaml
 ```
 
-Override the slot-1 model directly from the CLI:
+Override the slot-1 heuristics directly from the CLI:
 
 ```bash
 python run.py --config configs/default.yaml --slot1-model catboost
@@ -103,29 +103,52 @@ Outputs:
 - `artifacts/item_embeddings.npy`
 - `artifacts/item_embedding_index.json`
 
-To use an API-backed embedding provider, switch `embeddings.provider` to `openai_compatible` and set an API key in the environment:
+For a reviewer-friendly API-backed embedding provider, use the Gemini free-tier config. It uses Google's OpenAI-compatible embeddings endpoint, so it works with the existing code path without requiring an OpenAI account:
 
 ```bash
-export OPENAI_API_KEY=your_api_key
-python run.py --config configs/default.yaml
+cp .env.example .env
+# Fill in GEMINI_API_KEY inside .env
+python run.py --config configs/gemini_free.yaml
 ```
 
-Relevant config block:
+If you want a smaller first-pass benchmark that is more likely to fit within free-tier limits, use:
+
+```bash
+python run.py --config configs/gemini_free_small.yaml
+```
+
+Current finding from the first small-scope Gemini smoke test (`20260404T170310Z`):
+
+- embeddings completed successfully for `1000` scoped items in `10` API batches,
+- but discovery quality collapsed (`hit@4=0.0`, `recall@4=0.0`, `ndcg@4=0.0`, `candidate_recall=0.0`),
+- so `configs/gemini_free_small.yaml` should be treated as a plumbing/progress-check config, not a fair quality benchmark.
+
+Equivalent config block:
 
 ```yaml
 embeddings:
   provider: openai_compatible
   providers:
     openai_compatible:
-      endpoint_url: https://api.openai.com/v1/embeddings
-      model: text-embedding-3-small
+      endpoint_url: https://generativelanguage.googleapis.com/v1beta/openai/embeddings
+      model: gemini-embedding-001
       dimensions: 0
-      batch_size: 64
+      batch_size: 100
       timeout_seconds: 60.0
-      max_retries: 3
-      retry_backoff_seconds: 1.0
-      api_key_env: OPENAI_API_KEY
+      max_retries: 20
+      retry_backoff_seconds: 2.0
+      api_key_env: GEMINI_API_KEY
 ```
+
+If you want a different OpenAI-compatible provider later, keep `embeddings.provider: openai_compatible` and change only the endpoint URL, model, and `api_key_env`.
+
+The CLI auto-loads `.env` from the repo root on startup, so you do not need to manually `export` the key each time. Existing shell environment variables still take precedence over values in `.env`.
+
+The Gemini config also sets `embeddings.scope: train_candidate_union`, which means API embeddings are built only for the union of train-time heuristic discovery candidates across users instead of the full catalog. This keeps the experiment reproducible while making free-tier benchmarking more practical.
+
+API-backed embedding builds now checkpoint progress batch-by-batch in the artifacts directory. If a run stops mid-build because of quota/rate limits, rerunning with the same config resumes from the saved partial progress instead of starting over.
+
+Current operational limitation: the full `train_candidate_union` scope is about `7,137` items on this dataset, which is still large enough to hit Gemini AI Studio free-tier quota windows during the first build. The resumable checkpointing makes this survivable, but the first full build may still require multiple reruns across quota resets.
 
 ## Run Tests
 
@@ -221,7 +244,8 @@ Supervised slot-1 rolling-validation summary with:
 - **Supervised slot-1 configs:** `configs/logistic.yaml` keeps the calibrated baseline, while `configs/catboost.yaml` uses `min_prob_threshold=0.0` so slot-1 selection follows the learned ranking directly.
 - **Supervised slot-1 training:** logistic and CatBoost final fits are trained only on monthly snapshots whose label windows end before `2025-02-01`.
 - **Supervised slot-1 tuning:** the shared rolling-window path compares `21`- and `28`-day horizons with forward-chaining temporal validation, selects params by historical `slot1_hit@1`, and still logs mean average precision for each parameter set.
-- **Embeddings:** persisted item embeddings via either local `tfidf_svd` or API-backed `openai_compatible`, train-only recency-weighted user embeddings, semantic top-`250` candidate expansion.
+- **Embeddings:** persisted item embeddings via either local `tfidf_svd` or an API-backed OpenAI-compatible endpoint (for example Gemini), train-only recency-weighted user embeddings, semantic top-`250` candidate expansion.
+- **Embedding scope:** `full_catalog` by default; `train_candidate_union` is available for free-tier/API experiments where embedding the entire catalog would be too expensive or slow.
 - **Slots 2-5 score:**
   - `S = 0.20B + 0.60C + 0.15P + 0.10Q + 0.05F`
 - **Diversification:** MMR `lambda=0.75`, max 2 items per category, near-duplicate title filter.
@@ -232,6 +256,9 @@ Supervised slot-1 rolling-validation summary with:
 - Catalog format expected: NDJSON (`MLA_150K_2025.json`).
 - User activity format expected: JSON array (`user*_activity.json`).
 - Embedding artifacts are cached under `artifacts/` and reused unless the catalog text recipe or provider settings change.
+- `.env` is ignored by Git for local secrets, while `.env.example` is the tracked template each user should copy and fill in.
+- `configs/gemini_free.yaml` is the recommended external-provider config for reviewer reproduction because it avoids an OpenAI dependency and uses `GEMINI_API_KEY`.
+- `configs/gemini_free_small.yaml` uses the same provider path but caps the train-candidate-union embedding scope to a smaller deterministic subset for faster free-tier experiments.
 - Every pipeline execution creates a timestamped run folder under `artifacts/runs/` so prior run outputs are preserved.
 - Logistic pipeline supports optional hyperparameter tuning (`C`, `penalty`, `solver`, `class_weight`, `max_iter`, `fit_intercept`) via the `slot1_logistic` config block.
 - CatBoost and logistic slot-1 pipelines share the same rolling-window path; `rolling_windows` controls horizon selection, snapshot dates, and time-series validation boundaries, while `slot1_validation` controls slot-1-specific selection/tie-break settings.

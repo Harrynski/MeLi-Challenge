@@ -3,8 +3,10 @@ import json
 import os
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
 import pandas as pd
 
@@ -244,6 +246,154 @@ class EmbeddingsTests(unittest.TestCase):
                 reloaded = ensure_item_embeddings(self.catalog, tmp_dir, cached_cfg)
                 self.assertEqual(reloaded.item_ids.tolist(), store.item_ids.tolist())
                 self.assertEqual(requests_log, [])
+        finally:
+            if prior_env is None:
+                os.environ.pop(env_name, None)
+            else:
+                os.environ[env_name] = prior_env
+
+    def test_openai_compatible_provider_honors_retry_hint_on_429(self) -> None:
+        env_name = "TEST_EMBEDDING_API_KEY"
+        prior_env = os.environ.get(env_name)
+        attempts = {"count": 0}
+
+        def flaky_urlopen(req, timeout=0):  # type: ignore[no-untyped-def]
+            attempts["count"] += 1
+            payload = json.loads(req.data.decode("utf-8"))
+            batch = payload.get("input", [])
+            if isinstance(batch, str):
+                batch = [batch]
+
+            if attempts["count"] == 1:
+                message = (
+                    "Quota exceeded for metric. "
+                    "Please retry in 1.5s."
+                )
+                raise HTTPError(
+                    req.full_url,
+                    429,
+                    "Too Many Requests",
+                    hdrs=None,
+                    fp=BytesIO(json.dumps({"error": {"message": message}}).encode("utf-8")),
+                )
+
+            data = []
+            for idx, text in enumerate(batch):
+                text = str(text)
+                vector = [
+                    float(len(text)),
+                    float(text.lower().count("apple")),
+                    float(text.lower().count("drill")),
+                    float((sum(ord(ch) for ch in text) % 97) + 1),
+                ]
+                data.append({"index": idx, "embedding": vector})
+            return _FakeHTTPResponse({"data": data, "model": payload.get("model")})
+
+        try:
+            os.environ[env_name] = "unit-test-key"
+
+            with tempfile.TemporaryDirectory() as tmp_dir, mock.patch(
+                "src.embeddings.request.urlopen",
+                side_effect=flaky_urlopen,
+            ), mock.patch("src.embeddings.time.sleep") as sleep_mock:
+                cfg = copy.deepcopy(self.cfg)
+                cfg["embeddings"]["provider"] = "openai_compatible"
+                cfg["embeddings"]["providers"]["openai_compatible"] = {
+                    "endpoint_url": "https://example.test/v1/embeddings",
+                    "model": "mock-embedding-v1",
+                    "dimensions": 4,
+                    "batch_size": 10,
+                    "timeout_seconds": 5.0,
+                    "max_retries": 2,
+                    "retry_backoff_seconds": 0.1,
+                    "api_key_env": env_name,
+                }
+
+                store = ensure_item_embeddings(self.catalog, tmp_dir, cfg)
+
+                self.assertIsNotNone(store)
+                self.assertEqual(attempts["count"], 2)
+                sleep_mock.assert_called_once()
+                self.assertGreaterEqual(float(sleep_mock.call_args.args[0]), 1.5)
+        finally:
+            if prior_env is None:
+                os.environ.pop(env_name, None)
+            else:
+                os.environ[env_name] = prior_env
+
+    def test_openai_compatible_provider_resumes_from_partial_checkpoint(self) -> None:
+        env_name = "TEST_EMBEDDING_API_KEY"
+        prior_env = os.environ.get(env_name)
+        requests_log: list[dict] = []
+        fail_after_first_batch = {"enabled": True}
+
+        def resumable_urlopen(req, timeout=0):  # type: ignore[no-untyped-def]
+            payload = json.loads(req.data.decode("utf-8"))
+            batch = payload.get("input", [])
+            if isinstance(batch, str):
+                batch = [batch]
+            requests_log.append({"batch_size": len(batch), "payload": payload})
+
+            if fail_after_first_batch["enabled"] and len(requests_log) == 2:
+                raise HTTPError(
+                    req.full_url,
+                    500,
+                    "Internal Server Error",
+                    hdrs=None,
+                    fp=BytesIO(json.dumps({"error": {"message": "temporary failure"}}).encode("utf-8")),
+                )
+
+            data = []
+            for idx, text in enumerate(batch):
+                text = str(text)
+                vector = [
+                    float(len(text)),
+                    float(text.lower().count("apple")),
+                    float(text.lower().count("drill")),
+                    float((sum(ord(ch) for ch in text) % 97) + 1),
+                ]
+                data.append({"index": idx, "embedding": vector})
+            return _FakeHTTPResponse({"data": data, "model": payload.get("model")})
+
+        try:
+            os.environ[env_name] = "unit-test-key"
+
+            with tempfile.TemporaryDirectory() as tmp_dir, mock.patch(
+                "src.embeddings.request.urlopen",
+                side_effect=resumable_urlopen,
+            ):
+                cfg = copy.deepcopy(self.cfg)
+                cfg["embeddings"]["provider"] = "openai_compatible"
+                cfg["embeddings"]["providers"]["openai_compatible"] = {
+                    "endpoint_url": "https://example.test/v1/embeddings",
+                    "model": "mock-embedding-v1",
+                    "dimensions": 4,
+                    "batch_size": 2,
+                    "timeout_seconds": 5.0,
+                    "max_retries": 0,
+                    "retry_backoff_seconds": 0.0,
+                    "api_key_env": env_name,
+                }
+
+                with self.assertRaisesRegex(RuntimeError, "HTTP 500"):
+                    ensure_item_embeddings(self.catalog, tmp_dir, cfg)
+
+                partial_meta = json.loads(Path(tmp_dir, "item_embedding_partial.json").read_text(encoding="utf-8"))
+                self.assertEqual(int(partial_meta["completed_rows"]), 2)
+                self.assertTrue(Path(tmp_dir, "item_embeddings.partial.npy").exists())
+
+                fail_after_first_batch["enabled"] = False
+                requests_log.clear()
+
+                resumed_cfg = copy.deepcopy(cfg)
+                resumed_cfg["embeddings"]["force_rebuild"] = False
+                store = ensure_item_embeddings(self.catalog, tmp_dir, resumed_cfg)
+
+                self.assertEqual(store.item_ids.tolist(), [1, 2, 3])
+                self.assertEqual(len(requests_log), 1)
+                self.assertEqual(int(requests_log[0]["batch_size"]), 1)
+                self.assertFalse(Path(tmp_dir, "item_embedding_partial.json").exists())
+                self.assertFalse(Path(tmp_dir, "item_embeddings.partial.npy").exists())
         finally:
             if prior_env is None:
                 os.environ.pop(env_name, None)

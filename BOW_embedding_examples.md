@@ -92,3 +92,31 @@ Interpretation: user-level vectors work well for concentrated interests, but deg
 2. Run the same retrieval evaluation with API embeddings.
 3. Compare `candidate_recall`, relevant-in-candidates, and best relevant rank.
 4. Adopt API provider only if quality gain justifies cost/latency.
+
+## 5) Current API Experiment Findings
+
+We now have a working Gemini AI Studio path in the repo using the OpenAI-compatible embeddings endpoint, plus resumable batch checkpointing so partial progress survives quota interruptions.
+
+### What worked
+
+- The provider integration itself is valid.
+- A small deterministic smoke test completed with:
+  - provider: `gemini-embedding-001`
+  - scoped items embedded: `1000`
+  - API batch count: `10`
+- This confirmed that external embedding artifacts can be built, cached, and reused locally.
+
+### What failed
+
+- The first small-scope Gemini run was too aggressively capped and produced:
+  - `hit@4 = 0.0`
+  - `recall@4 = 0.0`
+  - `ndcg@4 = 0.0`
+  - `candidate_recall = 0.0`
+- Interpretation: the problem was not "Gemini semantically understands nothing"; the problem was that the `1000`-item cap excluded too much of the discovery universe.
+
+### Practical lesson
+
+- `tfidf_svd` remains the only complete, stable quality baseline so far.
+- Gemini free tier is usable for smoke tests and resumable builds.
+- A fair Gemini-vs-TF-IDF comparison still requires a larger scoped item budget that preserves candidate recall.

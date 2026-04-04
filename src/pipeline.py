@@ -15,6 +15,7 @@ High-level flow (called by `run.py`):
 """
 
 import json
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -82,6 +83,73 @@ def _make_run_artifacts_dir(base_dir: Path) -> tuple[Path, str]:
     return run_dir, run_id
 
 
+def _resolve_embedding_scope_catalog(
+    full_catalog_df: pd.DataFrame,
+    per_user: dict[str, dict],
+    cutoff: str,
+    cfg: dict,
+) -> pd.DataFrame:
+    """
+    Resolve which catalog items should receive embeddings for discovery.
+
+    Supported scopes:
+    - `full_catalog` (default): embed the full prepared catalog
+    - `train_candidate_union`: embed only the union of heuristic discovery candidates built
+      from train-only user histories at the main cutoff
+    """
+    emb_cfg = cfg.get("embeddings", {})
+    scope = str(emb_cfg.get("scope", "full_catalog")).strip().lower()
+    if scope in {"", "full_catalog"}:
+        return full_catalog_df
+
+    if scope != "train_candidate_union":
+        raise ValueError(
+            f"Unsupported embeddings.scope '{scope}'. "
+            "Expected one of: full_catalog, train_candidate_union."
+        )
+
+    ref_date = pd.to_datetime(cutoff)
+    candidate_ids: set[int] = set()
+    candidate_frequency: Counter[int] = Counter()
+    for user_id, data in per_user.items():
+        user_train = data["train"]
+        intent = build_user_intent(user_train, full_catalog_df, ref_date=ref_date, cfg=cfg)
+        candidates = retrieve_candidates(
+            user_id=user_id,
+            user_train_df=user_train,
+            catalog_df=full_catalog_df,
+            intent=intent,
+            cfg=cfg,
+            item_store=None,
+            embedding_profile=None,
+        )
+        batch_ids = candidates["item_id"].astype(int).tolist()
+        candidate_ids.update(batch_ids)
+        candidate_frequency.update(batch_ids)
+
+    if not candidate_ids:
+        return full_catalog_df
+
+    scoped_catalog_df = full_catalog_df[full_catalog_df["item_id"].astype(int).isin(candidate_ids)].copy()
+    if scoped_catalog_df.empty:
+        return full_catalog_df
+
+    scope_max_items = int(emb_cfg.get("scope_max_items", 0) or 0)
+    if scope_max_items > 0 and len(scoped_catalog_df) > scope_max_items:
+        scoped_catalog_df["scope_candidate_frequency"] = scoped_catalog_df["item_id"].map(
+            lambda item_id: int(candidate_frequency.get(int(item_id), 0))
+        )
+        scoped_catalog_df = (
+            scoped_catalog_df.sort_values(
+                ["scope_candidate_frequency", "quality_prior", "item_id"],
+                ascending=[False, False, True],
+            )
+            .head(scope_max_items)
+            .drop(columns=["scope_candidate_frequency"])
+        )
+    return scoped_catalog_df.reset_index(drop=True)
+
+
 def _write_json_outputs(base_dir: Path, run_dir: Path, filename: str, payload: dict | list) -> None:
     """Write the same JSON payload both to stable latest path and per-run snapshot path."""
     # Keep stable top-level files for convenience while preserving each run in runs/<timestamp>/.
@@ -115,10 +183,9 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
     catalog_path = data_dir / cfg.get("paths", {}).get("catalog_file", "MLA_150K_2025.json")
     user_glob = cfg.get("paths", {}).get("user_glob", "user*_activity.json")
 
-    # Prepare shared catalog features and optional semantic embedding artifacts.
+    # Prepare shared catalog features.
     raw_catalog = load_catalog_ndjson(str(catalog_path))
-    catalog_df = prepare_catalog_features(raw_catalog)
-    item_store = ensure_item_embeddings(catalog_df, artifacts_dir=artifacts_dir, cfg=cfg)
+    full_catalog_df = prepare_catalog_features(raw_catalog)
 
     user_files = sorted(data_dir.glob(user_glob))
     if not user_files:
@@ -151,8 +218,17 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         }
         train_events_by_user[user_id] = train_df
 
+    # Discovery can optionally use a reduced embedding catalog scoped from train-only candidates.
+    discovery_catalog_df = _resolve_embedding_scope_catalog(
+        full_catalog_df=full_catalog_df,
+        per_user=per_user,
+        cutoff=cutoff,
+        cfg=cfg,
+    )
+    item_store = ensure_item_embeddings(discovery_catalog_df, artifacts_dir=artifacts_dir, cfg=cfg)
+
     # Slot 1: compute shared stats once, then optionally train a supervised rescoring model.
-    slot1_stats = build_slot1_stats(train_events_by_user, catalog_df)
+    slot1_stats = build_slot1_stats(train_events_by_user, full_catalog_df)
     slot1_model_type = str(cfg.get("slot1", {}).get("model", "heuristic")).strip().lower()
     if slot1_model_type not in {"heuristic", "logistic", "catboost"}:
         raise ValueError(f"Unsupported slot1.model '{slot1_model_type}'")
@@ -162,7 +238,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
             per_user=per_user,
             cutoff=cutoff,
             stats=slot1_stats,
-            catalog_df=catalog_df,
+            catalog_df=full_catalog_df,
             cfg=cfg,
         )
     elif slot1_model_type == "catboost":
@@ -170,7 +246,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
             per_user=per_user,
             cutoff=cutoff,
             stats=slot1_stats,
-            catalog_df=catalog_df,
+            catalog_df=full_catalog_df,
             cfg=cfg,
         )
         if slot1_model_bundle.get("reason") == "catboost_not_installed":
@@ -228,7 +304,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
     # Enrich evaluation cfg with lightweight metadata lookup for ILD (titles + categories).
     item_lookup = {
         int(row.item_id): {"title": row.title, "category_id": int(row.category_id)}
-        for row in catalog_df[["item_id", "title", "category_id"]].itertuples(index=False)
+        for row in full_catalog_df[["item_id", "title", "category_id"]].itertuples(index=False)
     }
     eval_cfg = dict(cfg)
     eval_cfg.setdefault("evaluation", {})
@@ -256,7 +332,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
             user_train_df=user_train,
             ref_date=ref_date,
             stats=slot1_stats,
-            catalog_df=catalog_df,
+            catalog_df=full_catalog_df,
             cfg=cfg,
         )
         slot1_scored = score_slot1_candidates_with_model(slot1_scored, slot1_model_bundle)
@@ -279,7 +355,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         # - retrieve candidates (heuristic + optional semantic expansion),
         # - compute component scores (B,C,P,Q,F) and a weighted final score,
         # - diversify top-k with MMR to avoid near-duplicates.
-        intent = build_user_intent(user_train, catalog_df, ref_date=ref_date, cfg=cfg)
+        intent = build_user_intent(user_train, discovery_catalog_df, ref_date=ref_date, cfg=cfg)
         embedding_profile = build_user_embedding_profile(
             user_events_df=user_train,
             ref_date=ref_date,
@@ -289,7 +365,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         candidates = retrieve_candidates(
             user_id,
             user_train,
-            catalog_df,
+            discovery_catalog_df,
             intent,
             cfg,
             item_store=item_store,
@@ -299,12 +375,12 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
             candidates,
             intent,
             user_train,
-            catalog_df,
+            discovery_catalog_df,
             cfg,
             item_store=item_store,
             embedding_profile=embedding_profile,
         )
-        reranked = mmr_rerank_topk(scored, catalog_df, k=4, cfg=cfg)
+        reranked = mmr_rerank_topk(scored, discovery_catalog_df, k=4, cfg=cfg)
 
         discovery_items = reranked["item_id"].astype(int).tolist() if not reranked.empty else []
 
@@ -313,13 +389,18 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         if slot1_item is not None:
             exclude_items.add(int(slot1_item))
 
-        discovery_items = _fill_top_quality(discovery_items, catalog_df, exclude_ids=exclude_items, k=4)
+        discovery_items = _fill_top_quality(discovery_items, discovery_catalog_df, exclude_ids=exclude_items, k=4)
 
         carousel = [int(slot1_item)] if slot1_item is not None else []
         carousel.extend(discovery_items)
 
         if len(carousel) < 5:
-            carousel = _fill_top_quality(carousel, catalog_df, exclude_ids=set(exclude_items) | set(carousel), k=5)
+            carousel = _fill_top_quality(
+                carousel,
+                discovery_catalog_df,
+                exclude_ids=set(exclude_items) | set(carousel),
+                k=5,
+            )
 
         carousel = carousel[:5]
 
