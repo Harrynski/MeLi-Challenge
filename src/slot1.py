@@ -1,5 +1,19 @@
 from __future__ import annotations
 
+"""
+Slot 1 = repurchase candidate selection.
+
+This module is a deterministic (non-ML) heuristic model:
+- It only considers items the user has bought before (from train history).
+- It estimates an expected repurchase cycle length `mu` (days) using a fallback chain:
+    user-item -> user-category -> global-category -> global prior
+- It scores candidates by "how due" they are relative to `mu` plus repeat-support,
+  and returns a top item with a small explanation payload for artifacts.
+
+Supervised variants (logistic/CatBoost) reuse the same candidate table and features,
+but live in `src/slot1_logistic.py` and `src/slot1_catboost.py`.
+"""
+
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -22,10 +36,17 @@ class Slot1Params:
 
 
 def _sigmoid(x: float) -> float:
+    """Numerically simple sigmoid for converting a linear score to (0,1)."""
     return float(1.0 / (1.0 + np.exp(-x)))
 
 
 def _dedupe_buy_same_day(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Deduplicate same-day duplicate buys for a user-item pair.
+
+    Same-day duplicates create 0-day gaps and can distort any cycle/interval estimate,
+    so we keep at most one buy per (user_id, item_id, day).
+    """
     buys = df[df["type"] == "buy"].copy()
     if buys.empty:
         return buys
@@ -36,6 +57,7 @@ def _dedupe_buy_same_day(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _positive_gaps_days(dates: pd.Series) -> list[int]:
+    """Return strictly positive day gaps between unique buy-days."""
     uniq = pd.to_datetime(pd.Series(dates).dropna().sort_values()).dt.floor("D").drop_duplicates().tolist()
     if len(uniq) < 2:
         return []
@@ -48,6 +70,15 @@ def _positive_gaps_days(dates: pd.Series) -> list[int]:
 
 
 def build_slot1_stats(train_events_by_user: dict[str, pd.DataFrame], catalog_df: pd.DataFrame) -> dict:
+    """
+    Precompute repurchase gap statistics from train-period events.
+
+    Produces:
+    - item_stats[(user_id,item_id)]: median inter-buy gap + support + last buy
+    - user_cat_stats[(user_id,category_id)]: median gap pooled within category
+    - global_cat_stats[category_id]: median gap pooled across users
+    - global_gap_median: global prior gap across all observed gaps
+    """
     catalog_map = catalog_df[["item_id", "category_id"]].drop_duplicates(subset=["item_id"])
 
     all_buys = []
@@ -118,6 +149,12 @@ def _estimate_mu(
     stats: dict,
     params: Slot1Params,
 ) -> float:
+    """
+    Estimate expected repurchase cycle length `mu` (days) with reliability-weighted fallbacks.
+
+    We weight candidate medians by their support (number of positive gaps) and only
+    use a level if it has enough data. A small global prior is always mixed in.
+    """
     item_info = stats["item_stats"].get((user_id, item_id), {})
     user_cat_info = stats["user_cat_stats"].get((user_id, category_id), {})
     global_cat_info = stats["global_cat_stats"].get(category_id, {})
@@ -166,6 +203,7 @@ def _cycle_fit(days_since_last_buy: int, mu_cycle_days: float) -> float:
 
 
 def _support_strength(buy_days: int) -> float:
+    """Monotone repeat-support signal in [0,1] from number of distinct buy-days."""
     return float(min(1.0, np.log1p(max(buy_days, 0)) / np.log(5.0)))
 
 
@@ -177,6 +215,15 @@ def score_slot1_candidates(
     catalog_df: pd.DataFrame,
     cfg: dict,
 ) -> pd.DataFrame:
+    """
+    Build a per-item candidate table from the user's buy history and score it.
+
+    Output rows (one per previously bought item) include:
+    - cycle estimate: `mu_cycle_days`
+    - timing: `days_since_last_buy`, `timing_fit`, `overdue_ratio`
+    - support: `buy_days`, `support_strength`
+    - final heuristic scores: `prob` and `due_freq_score`
+    """
     params = Slot1Params(
         min_days_since_last_buy=int(cfg.get("slot1", {}).get("min_days_since_last_buy", 3)),
         min_prob_threshold=float(cfg.get("slot1", {}).get("min_prob_threshold", 0.55)),
@@ -202,12 +249,18 @@ def score_slot1_candidates(
         buy_days = int(buy_dates.dt.floor("D").nunique())
         category_id = int(item_to_category.get(item_id, -1))
 
+        # Estimate expected cycle length for this user-item via fallback chain.
         mu = _estimate_mu(user_id, item_id, category_id, stats, params)
         overdue_ratio = float(days_since / max(mu, 1e-6))
+
+        # Convert raw timing to "how due is it?" (peaks near mu, decays away from mu).
         timing_fit = _cycle_fit(days_since, mu)
         support_strength = _support_strength(buy_days)
+
+        # Mild recency decay to avoid surfacing very stale one-off items by default.
         recency_decay = float(np.exp(-days_since / 120.0))
 
+        # A probability-like score (main ranking) and a deterministic fallback score.
         z = 2.0 * timing_fit + 0.9 * support_strength + 0.2 * recency_decay - 0.4
         prob = _sigmoid(z)
         due_freq_score = 0.6 * timing_fit + 0.3 * support_strength + 0.1 * recency_decay
@@ -238,6 +291,14 @@ def score_slot1_candidates(
 
 
 def select_slot1(scored_df: pd.DataFrame, cfg: dict) -> dict:
+    """
+    Choose the Slot-1 item from the scored candidate table.
+
+    Decision rule:
+    - filter to items with >= `min_days_since_last_buy` (if any)
+    - if any has `prob >= min_prob_threshold`, pick the top one ("probability")
+    - else fall back to best `due_freq_score` ("fallback_due_freq")
+    """
     min_days = int(cfg.get("slot1", {}).get("min_days_since_last_buy", 3))
     min_prob = float(cfg.get("slot1", {}).get("min_prob_threshold", 0.55))
 

@@ -1,5 +1,20 @@
 from __future__ import annotations
 
+"""
+Slots 2-5 = discovery recommendation logic.
+
+This module follows a production-style retrieval + ranking + diversification pattern:
+1) Build a lightweight "user intent" summary from train-period events.
+2) Retrieve a candidate pool (category/quality heuristics + optional semantic expansion).
+3) Score candidates with 5 components:
+   - B: behavior/category affinity
+   - C: content relevance (lexical TF-IDF + optional semantic embedding signals)
+   - P: price fit
+   - Q: quality prior
+   - F: freshness / avoid recent repeats
+4) Diversify the top-k with a greedy MMR reranker and near-duplicate filtering.
+"""
+
 import re
 from collections import Counter, defaultdict
 
@@ -12,6 +27,7 @@ from src.embeddings import ItemEmbeddingStore, UserEmbeddingProfile, candidate_e
 
 
 def _normalize_title(text: str) -> str:
+    """Lowercase + strip punctuation + collapse whitespace (for lexical similarity)."""
     text = (text or "").lower()
     text = re.sub(r"[^a-z0-9\s]+", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
@@ -19,11 +35,13 @@ def _normalize_title(text: str) -> str:
 
 
 def _price_fit(price: float, median_price: float, iqr_price: float) -> float:
+    """Soft score in [0,1] that decays as price deviates from user's typical spend."""
     denom = max(iqr_price, 0.25 * max(median_price, 1.0), 1e-6)
     return float(np.exp(-abs(price - median_price) / denom))
 
 
 def _title_jaccard(a: str, b: str) -> float:
+    """Token-set Jaccard similarity for quick near-duplicate detection."""
     sa = set(_normalize_title(a).split())
     sb = set(_normalize_title(b).split())
     if not sa and not sb:
@@ -34,6 +52,15 @@ def _title_jaccard(a: str, b: str) -> float:
 
 
 def build_user_intent(user_train_df: pd.DataFrame, catalog_df: pd.DataFrame, ref_date: pd.Timestamp, cfg: dict) -> dict:
+    """
+    Summarize a user's recent interests from train-period events.
+
+    Outputs:
+    - decayed category signals from buys/views, and top categories
+    - sets of recent items/categories (for freshness filtering)
+    - robust estimate of typical price (median + IQR)
+    - a short list of recent `title_clean` strings for lexical profile matching
+    """
     train = user_train_df.copy()
     train["date"] = pd.to_datetime(train["date"], errors="coerce")
     train = train.dropna(subset=["date"]) 
@@ -117,6 +144,13 @@ def retrieve_candidates(
     item_store: ItemEmbeddingStore | None = None,
     embedding_profile: UserEmbeddingProfile | None = None,
 ) -> pd.DataFrame:
+    """
+    Candidate retrieval for discovery slots (2-5).
+
+    Retrieval sources:
+    - heuristic: top `quality_prior` within the user's top intent categories + global fallback
+    - semantic (optional): nearest neighbors from an embedding store using a user seed vector
+    """
     del user_id, user_train_df  # interface symmetry
 
     max_candidates = int(cfg.get("discovery", {}).get("max_candidates", 2000))
@@ -209,6 +243,16 @@ def score_discovery_candidates(
     item_store: ItemEmbeddingStore | None = None,
     embedding_profile: UserEmbeddingProfile | None = None,
 ) -> pd.DataFrame:
+    """
+    Compute discovery component scores and a weighted final score.
+
+    Components (all clipped to [0,1]):
+    - B: behavior/category affinity (decayed category signals)
+    - C: content relevance (lexical TF-IDF profile + semantic embedding similarities)
+    - P: price fit
+    - Q: quality prior
+    - F: freshness (downweight recently seen/bought items/categories)
+    """
     del user_train_df, catalog_df  # interface symmetry for future expansions
 
     if candidates_df.empty:
@@ -229,10 +273,12 @@ def score_discovery_candidates(
 
     scored = candidates_df.copy()
 
+    # B: behavior signal from category-level decayed buy/view weights.
     buy_component = scored["category_id"].map(lambda c: float(buy_cat_signal.get(int(c), 0.0)) / max_buy_cat)
     view_component = scored["category_id"].map(lambda c: float(view_cat_signal.get(int(c), 0.0)) / max_view_cat)
     scored["B"] = (0.65 * buy_component + 0.35 * view_component).clip(0.0, 1.0)
 
+    # C (lexical): match candidate titles against a TF-IDF profile built from recent interacted titles.
     category_match = scored["category_id"].map(lambda c: 1.0 if int(c) in top_categories else 0.0)
 
     if profile_titles:
@@ -247,6 +293,7 @@ def score_discovery_candidates(
 
     lexical_content = (0.7 * title_sim.values + 0.3 * category_match.values).clip(0.0, 1.0)
 
+    # C (semantic): compute similarity features from user/buy/view embeddings and recent interactions.
     emb_features = candidate_embedding_features(
         scored["item_id"].astype(int).tolist(),
         item_store=item_store,
@@ -275,6 +322,7 @@ def score_discovery_candidates(
         + 0.05 * scored.get("semantic_similarity", 0.0)
     ).clip(0.0, 1.0)
 
+    # Blend lexical and semantic content. If semantic inputs are unavailable, blend weight becomes 0.
     semantic_enabled = (
         item_store is not None
         and embedding_profile is not None
@@ -288,7 +336,10 @@ def score_discovery_candidates(
     semantic_blend = min(max(semantic_blend, 0.0), 1.0)
     scored["C"] = ((1.0 - semantic_blend) * lexical_content + semantic_blend * scored["semantic_content"]).clip(0.0, 1.0)
 
+    # P: price fit around the user's median (with IQR scale).
     scored["P"] = scored["price_value"].map(lambda p: _price_fit(float(p), median_price, iqr_price)).clip(0.0, 1.0)
+
+    # Q: catalog quality prior (computed during catalog feature prep).
     scored["Q"] = scored["quality_prior"].astype(float).clip(0.0, 1.0)
 
     def freshness(row: pd.Series) -> float:
@@ -302,6 +353,7 @@ def score_discovery_candidates(
 
     scored["F"] = scored.apply(freshness, axis=1).clip(0.0, 1.0)
 
+    # Final weighted score used for ranking before MMR reranking.
     w = cfg.get("discovery", {})
     scored["score"] = (
         float(w.get("w_behavior", 0.40)) * scored["B"]
@@ -315,6 +367,16 @@ def score_discovery_candidates(
 
 
 def mmr_rerank_topk(scored_df: pd.DataFrame, catalog_df: pd.DataFrame, k: int, cfg: dict) -> pd.DataFrame:
+    """
+    Greedy MMR reranker to diversify the top-k results.
+
+    Objective (per step):
+    - maximize: lambda * relevance(score) - (1 - lambda) * max_similarity_to_selected
+
+    Safeguards:
+    - cap same-category items in the final 4 discovery slots
+    - hard-filter near-duplicate titles using Jaccard(token) threshold
+    """
     del catalog_df  # already included in scored_df fields
 
     if scored_df.empty:

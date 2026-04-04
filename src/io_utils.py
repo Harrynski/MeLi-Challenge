@@ -1,5 +1,17 @@
 from __future__ import annotations
 
+"""
+I/O and feature preparation utilities.
+
+This module is the "data contract" for the rest of the pipeline:
+- Loads raw catalog + user event files into DataFrames.
+- Builds derived catalog features used by retrieval/ranking/evaluation:
+  - normalized title (`title_clean`)
+  - numeric price (`price_value`)
+  - quality prior from 6-month views/buys (`quality_prior`)
+  - embedding source text (`embedding_text`) used by `src/embeddings.py`
+"""
+
 import json
 import re
 from pathlib import Path
@@ -21,6 +33,7 @@ EMBEDDING_TEXT_RECIPE = [
 
 
 def _normalize_title(text: str) -> str:
+    """Normalize a title for lexical features (lowercase, strip punctuation, collapse spaces)."""
     text = (text or "").lower()
     text = re.sub(r"[^a-z0-9\s]+", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
@@ -28,6 +41,7 @@ def _normalize_title(text: str) -> str:
 
 
 def _safe_nested_number(obj: dict, *keys: str, default: float = 0.0) -> float:
+    """Safely read a nested numeric field from a dict, returning `default` if missing/invalid."""
     cur = obj
     for key in keys:
         if not isinstance(cur, dict) or key not in cur:
@@ -40,6 +54,7 @@ def _safe_nested_number(obj: dict, *keys: str, default: float = 0.0) -> float:
 
 
 def _safe_nested_text(obj: dict, *keys: str, default: str = "") -> str:
+    """Safely read a nested text field from a dict, returning `default` if missing/None."""
     cur = obj
     for key in keys:
         if not isinstance(cur, dict) or key not in cur:
@@ -51,6 +66,7 @@ def _safe_nested_text(obj: dict, *keys: str, default: str = "") -> str:
 
 
 def _sum_monthly(stats_obj: dict, field: str) -> float:
+    """Sum a monthly stats dict like `stats[field] = {month: value, ...}` into a float."""
     values = (stats_obj or {}).get(field, {})
     if not isinstance(values, dict):
         return 0.0
@@ -64,6 +80,7 @@ def _sum_monthly(stats_obj: dict, field: str) -> float:
 
 
 def load_catalog_ndjson(path: str) -> pd.DataFrame:
+    """Load the catalog from newline-delimited JSON into a DataFrame."""
     records: list[dict] = []
     file_path = Path(path)
 
@@ -84,6 +101,12 @@ def load_catalog_ndjson(path: str) -> pd.DataFrame:
 
 
 def load_user_events(path: str, user_id: str) -> pd.DataFrame:
+    """
+    Load a user's activity JSON file into a normalized events DataFrame.
+
+    Expected schema (per row): `{date, type, item_id}`.
+    Adds `user_id` and normalizes `date`, `type`, and `item_id` dtypes.
+    """
     file_path = Path(path)
     with file_path.open("r", encoding="utf-8") as f:
         events = json.load(f)
@@ -107,6 +130,13 @@ def load_user_events(path: str, user_id: str) -> pd.DataFrame:
 
 
 def build_catalog_embedding_text(record: dict) -> str:
+    """
+    Build the canonical text representation used for item embeddings.
+
+    This uses a subset of stable catalog fields (title + structured metadata) and
+    produces a multi-line text block. `src/embeddings.py` consumes `embedding_text`
+    to build item vectors.
+    """
     rec = record if isinstance(record, dict) else {}
     parts = []
 
@@ -143,6 +173,16 @@ def build_catalog_embedding_text(record: dict) -> str:
 
 
 def prepare_catalog_features(catalog_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Prepare the catalog feature table used by retrieval, ranking, and evaluation.
+
+    Adds:
+    - `title_clean`: normalized title for lexical matching
+    - `price_value`: numeric price (median-imputed)
+    - `total_views_6m` / `total_buys_6m`: summed monthly stats
+    - `quality_prior`: simple popularity proxy from normalized log views/buys
+    - `embedding_text`: embedding source text for `src/embeddings.py`
+    """
     df = catalog_df.copy()
 
     if "title" not in df.columns:

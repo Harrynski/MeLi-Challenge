@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+"""
+Supervised Slot-1 time-series helpers (rolling snapshots + forward-chaining folds).
+
+This module does not train a model directly. It defines how we:
+- build historical snapshot datasets with a fixed forward-looking label horizon,
+- generate forward-chaining folds (train on earlier snapshots, validate on later ones),
+to tune supervised Slot-1 models without random splits or leakage.
+"""
+
 from typing import Any
 
 import pandas as pd
@@ -8,12 +17,13 @@ from src.eval import split_train_eval
 from src.slot1 import build_slot1_stats
 from src.slot1_logistic import build_slot1_training_table
 
-SUPPORTED_SLOT1_HORIZONS = (21, 28)
+SUPPORTED_SLOT1_HORIZONS = (21, 28, 30)
 _ALLOWED_SELECTION_METRICS = {"slot1_hit@1"}
 _ALLOWED_TIE_BREAK_METRICS = {"average_precision"}
 
 
 def _normalize_date(value: object, field_name: str) -> pd.Timestamp:
+    """Parse a date-like value and normalize it to midnight; raise on invalid input."""
     ts = pd.to_datetime(value, errors="coerce")
     if pd.isna(ts):
         raise ValueError(f"Invalid {field_name}: {value!r}")
@@ -21,10 +31,12 @@ def _normalize_date(value: object, field_name: str) -> pd.Timestamp:
 
 
 def _date_str(value: pd.Timestamp | object) -> str:
+    """Format a date-like value as YYYY-MM-DD (normalized)."""
     return pd.Timestamp(value).normalize().strftime("%Y-%m-%d")
 
 
 def _normalize_metric(value: object, allowed: set[str], default: str) -> str:
+    """Normalize metric names (aliases) and enforce allowed values."""
     normalized = str(value or default).strip().lower().replace("_at_", "@").replace("_", "")
     aliases = {
         "slot1hit@1": "slot1_hit@1",
@@ -39,6 +51,7 @@ def _normalize_metric(value: object, allowed: set[str], default: str) -> str:
 
 
 def _normalize_horizon_days(value: object) -> int:
+    """Ensure horizon is one of `SUPPORTED_SLOT1_HORIZONS`."""
     horizon_days = int(value)
     if horizon_days not in SUPPORTED_SLOT1_HORIZONS:
         raise ValueError(
@@ -48,6 +61,13 @@ def _normalize_horizon_days(value: object) -> int:
 
 
 def _get_full_user_events(data: dict[str, Any]) -> pd.DataFrame:
+    """
+    Return a user's full event history.
+
+    The pipeline may store either:
+    - a complete `events` DataFrame, OR
+    - multiple slices (`train`, `eval`, `slot1_eval`).
+    """
     events = data.get("events")
     if isinstance(events, pd.DataFrame) and not events.empty:
         full_events = events.copy()
@@ -72,6 +92,13 @@ def resolve_slot1_supervised_cfg(
     final_cutoff: str,
     final_eval_end: str,
 ) -> dict[str, Any]:
+    """
+    Normalize and validate Slot-1 supervised time-series settings.
+
+    A "snapshot" defines a historical recommendation timestamp (cutoff_date).
+    Labels are computed from the forward-looking window:
+      [cutoff_date, cutoff_date + label_horizon_days)
+    """
     raw_cfg = cfg.get("slot1_supervised", {})
     if not isinstance(raw_cfg, dict):
         raw_cfg = {}
@@ -96,10 +123,12 @@ def resolve_slot1_supervised_cfg(
     final_eval_end_ts = _normalize_date(final_eval_end, "split.eval_end_date")
     slot1_eval_end_ts = final_cutoff_ts + pd.Timedelta(days=label_horizon_days)
 
+    # Snapshot cadence controls how often we create historical cutoffs (monthly = MS).
     snapshot_cadence = str(raw_cfg.get("snapshot_cadence", "monthly")).strip().lower()
     if snapshot_cadence != "monthly":
         raise ValueError("slot1_supervised.snapshot_cadence must be 'monthly'")
 
+    # Candidate pool constraint for this phase: repeat-only candidates (previous buys).
     candidate_pool = str(raw_cfg.get("candidate_pool", "repeat_only")).strip().lower()
     if candidate_pool != "repeat_only":
         raise ValueError("slot1_supervised.candidate_pool must be 'repeat_only' in this phase")
@@ -149,6 +178,12 @@ def resolve_slot1_supervised_cfg(
 
 
 def resolve_slot1_eval_window(cfg: dict, final_cutoff: str, final_eval_end: str) -> tuple[str, dict[str, Any]]:
+    """
+    Compute the Slot-1 eval end date for the final holdout cutoff.
+
+    Slot 1 may use a fixed horizon window (e.g., 28 days) even when the global
+    discovery eval window is longer.
+    """
     supervised_cfg = resolve_slot1_supervised_cfg(cfg, final_cutoff=final_cutoff, final_eval_end=final_eval_end)
     return supervised_cfg["slot1_eval_end_date"], supervised_cfg
 
@@ -158,6 +193,12 @@ def _monthly_snapshot_cutoffs(
     final_cutoff_ts: pd.Timestamp,
     horizon_days: int,
 ) -> list[pd.Timestamp]:
+    """
+    Generate month-start snapshot cutoffs.
+
+    We only keep cutoffs whose label window fits fully before `final_cutoff_ts`
+    so model selection cannot peek into the final holdout period.
+    """
     candidate_cutoffs = pd.date_range(start=snapshot_start_ts, end=final_cutoff_ts - pd.Timedelta(days=1), freq="MS")
     return [
         pd.Timestamp(cutoff).normalize()
@@ -174,6 +215,15 @@ def build_slot1_supervised_snapshots(
     final_eval_end: str,
     horizon_days: int,
 ) -> list[dict[str, Any]]:
+    """
+    Build rolling snapshots for supervised Slot-1 training/validation.
+
+    For each snapshot cutoff date:
+    - train = events before cutoff
+    - eval  = events in [cutoff, label_end)
+    - stats are recomputed on that snapshot's train split
+    - training_table rows are labeled using future buys in that snapshot eval window
+    """
     supervised_cfg = resolve_slot1_supervised_cfg(cfg, final_cutoff=final_cutoff, final_eval_end=final_eval_end)
     normalized_horizon_days = _normalize_horizon_days(horizon_days)
 
@@ -192,6 +242,7 @@ def build_slot1_supervised_snapshots(
         train_events_by_user: dict[str, pd.DataFrame] = {}
         for user_id, data in per_user.items():
             events = _get_full_user_events(data)
+            # Snapshot-specific temporal split: labels come only from the forward window.
             train_df, eval_df = split_train_eval(events, cutoff=cutoff_date, eval_end=label_end_date)
             snapshot_per_user[user_id] = {
                 "events": events,
@@ -229,6 +280,12 @@ def build_forward_chaining_slot1_folds(
     snapshots: list[dict[str, Any]],
     validation_start_date: str,
 ) -> list[dict[str, Any]]:
+    """
+    Create forward-chaining folds from the ordered snapshots.
+
+    Fold n validates on snapshot n and trains on snapshots 1..n-1.
+    Validation starts at `validation_start_date` to ensure enough training history exists.
+    """
     validation_start_ts = _normalize_date(validation_start_date, "validation_start_date")
     folds: list[dict[str, Any]] = []
 
@@ -259,6 +316,7 @@ def combine_snapshot_training_tables(
     fold_id: str,
     fold_role: str,
 ) -> pd.DataFrame:
+    """Concatenate snapshot training tables and annotate fold_id/fold_role for reporting."""
     tables = []
     for snapshot in snapshots:
         table = snapshot.get("training_table")

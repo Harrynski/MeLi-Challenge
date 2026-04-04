@@ -1,5 +1,29 @@
 from __future__ import annotations
 
+"""
+Embeddings layer for discovery ranking.
+
+This module provides three things:
+
+1) Item embeddings + artifact caching
+   - Builds a dense embedding matrix for catalog items using one of:
+       - `tfidf_svd` (local, deterministic baseline)
+       - `openai_compatible` (API-backed embeddings via an OpenAI-compatible endpoint)
+   - Persists artifacts under `artifacts/`:
+       - `item_embeddings.npy` (row-normalized float32 vectors)
+       - `item_embedding_index.json` (row_index -> item_id mapping + metadata)
+   - Uses a catalog signature + provider settings + source text recipe to decide when rebuilds are needed.
+
+2) Train-only user embedding profiles
+   - Builds a user vector as a time-decayed weighted mean of the user's interacted item vectors.
+   - Produces separate overall/buy/view vectors and lists of recent item ids.
+   - Enforces temporal hygiene: only events strictly before `ref_date` are used.
+
+3) Candidate embedding similarity features
+   - Computes cosine-similarity features between candidate items and the user profile vectors and
+     recent interacted items. These features feed into discovery scoring (`src/discovery.py`).
+"""
+
 import hashlib
 import json
 import os
@@ -20,6 +44,7 @@ from src.slot1 import _dedupe_buy_same_day
 
 
 def _normalize_rows(matrix: np.ndarray) -> np.ndarray:
+    """L2-normalize each row (safe for NaNs/infs) to support cosine similarity via dot product."""
     arr = np.asarray(matrix, dtype=np.float32)
     arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
     if arr.ndim == 1:
@@ -30,6 +55,7 @@ def _normalize_rows(matrix: np.ndarray) -> np.ndarray:
 
 
 def _normalize_vector(vector: np.ndarray | None) -> np.ndarray | None:
+    """L2-normalize a single vector; returns None for empty/zero vectors."""
     if vector is None:
         return None
     arr = np.asarray(vector, dtype=np.float32).reshape(-1)
@@ -41,10 +67,16 @@ def _normalize_vector(vector: np.ndarray | None) -> np.ndarray | None:
 
 
 def _cosine_to_unit_interval(values: np.ndarray) -> np.ndarray:
+    """Clamp cosine-like values into [0,1] (we treat negative as 0 for downstream blending)."""
     return np.clip(np.asarray(values, dtype=np.float32), 0.0, 1.0)
 
 
 def _catalog_signature(catalog_df: pd.DataFrame) -> str:
+    """
+    Stable hash of the embedding source text for the catalog.
+
+    If the signature changes, cached item embeddings are treated as stale and rebuilt.
+    """
     digest = hashlib.sha1()
     sample = catalog_df[["item_id", "embedding_text"]].drop_duplicates(subset=["item_id"]).sort_values("item_id")
     for row in sample.itertuples(index=False):
@@ -57,6 +89,12 @@ def _catalog_signature(catalog_df: pd.DataFrame) -> str:
 
 @dataclass
 class ItemEmbeddingStore:
+    """
+    In-memory embedding index.
+
+    - `embeddings` are row-normalized, so cosine similarity is a dot product.
+    - `topk()` returns nearest neighbors for a query vector.
+    """
     item_ids: np.ndarray
     embeddings: np.ndarray
     metadata: dict
@@ -83,6 +121,11 @@ class ItemEmbeddingStore:
         return self.embeddings[rows]
 
     def topk(self, vector: np.ndarray | None, top_k: int, exclude_ids: set[int] | None = None) -> pd.DataFrame:
+        """
+        Return the top-k nearest items by cosine similarity (dot product on unit vectors).
+
+        `exclude_ids` can be used to filter out already-interacted items.
+        """
         if vector is None or top_k <= 0 or self.embeddings.size == 0:
             return pd.DataFrame(columns=["item_id", "semantic_similarity"])
 
@@ -117,6 +160,7 @@ class ItemEmbeddingStore:
 
 @dataclass
 class UserEmbeddingProfile:
+    """User-level embedding vectors + recent interaction lists (used for similarity features)."""
     overall_embedding: np.ndarray | None
     buy_embedding: np.ndarray | None
     view_embedding: np.ndarray | None
@@ -126,6 +170,7 @@ class UserEmbeddingProfile:
 
 
 def _canonical_provider_name(provider: str | None) -> str:
+    """Normalize provider aliases to internal provider ids."""
     name = str(provider or "").strip().lower()
     aliases = {
         "openai": "openai_compatible",
@@ -138,6 +183,7 @@ def _canonical_provider_name(provider: str | None) -> str:
 
 
 def _safe_embedding_texts(catalog_df: pd.DataFrame) -> list[str]:
+    """Ensure each catalog row has a non-empty embedding text (fallback to item_id)."""
     texts = catalog_df["embedding_text"].fillna("").astype(str).tolist()
     item_ids = catalog_df["item_id"].astype("int64").tolist()
 
@@ -149,6 +195,7 @@ def _safe_embedding_texts(catalog_df: pd.DataFrame) -> list[str]:
 
 
 def _tfidf_provider_settings(cfg: dict) -> dict:
+    """Read TF-IDF+SVD provider settings from config, applying defaults."""
     provider_cfg = cfg.get("embeddings", {}).get("providers", {}).get("tfidf_svd", {})
     return {
         "min_df": int(provider_cfg.get("min_df", 2)),
@@ -160,6 +207,7 @@ def _tfidf_provider_settings(cfg: dict) -> dict:
 
 
 def _openai_provider_settings(cfg: dict) -> dict:
+    """Read OpenAI-compatible embedding provider settings from config, applying defaults."""
     provider_cfg = cfg.get("embeddings", {}).get("providers", {}).get("openai_compatible", {})
     api_key_env = str(provider_cfg.get("api_key_env", "OPENAI_API_KEY")).strip() or "OPENAI_API_KEY"
     inline_key = str(provider_cfg.get("api_key", "")).strip()
@@ -179,6 +227,7 @@ def _openai_provider_settings(cfg: dict) -> dict:
 
 
 def _current_provider_settings(cfg: dict, provider: str) -> dict:
+    """Return the effective provider settings for metadata/caching checks."""
     provider_name = _canonical_provider_name(provider)
     if provider_name == "tfidf_svd":
         return _tfidf_provider_settings(cfg)
@@ -188,6 +237,10 @@ def _current_provider_settings(cfg: dict, provider: str) -> dict:
 
 
 def _build_tfidf_svd_embeddings(catalog_df: pd.DataFrame, cfg: dict) -> tuple[np.ndarray, dict]:
+    """
+    Build a local, deterministic embedding matrix from catalog text:
+    TF-IDF -> (optional) TruncatedSVD -> row-normalize.
+    """
     provider_settings = _tfidf_provider_settings(cfg)
     min_df = int(provider_settings["min_df"])
     max_features = int(provider_settings["max_features"])
@@ -245,6 +298,7 @@ def _build_tfidf_svd_embeddings(catalog_df: pd.DataFrame, cfg: dict) -> tuple[np
 
 
 def _resolve_api_key(provider_settings: dict, provider_cfg: dict) -> str:
+    """Resolve API key from inline config or from the configured environment variable."""
     inline_key = str(provider_cfg.get("api_key", "")).strip()
     if inline_key:
         return inline_key
@@ -261,6 +315,7 @@ def _resolve_api_key(provider_settings: dict, provider_cfg: dict) -> str:
 
 
 def _parse_api_error(body: bytes) -> str:
+    """Best-effort extraction of a readable error message from an API response body."""
     if not body:
         return "empty response body"
     try:
@@ -288,6 +343,11 @@ def _post_json_with_retries(
     max_retries: int,
     retry_backoff_seconds: float,
 ) -> dict:
+    """
+    POST JSON with basic exponential backoff for common transient failure codes.
+
+    Implemented with stdlib `urllib` to avoid extra HTTP dependencies.
+    """
     retriable_codes = {429, 500, 502, 503, 504}
 
     for attempt in range(max_retries + 1):
@@ -321,6 +381,11 @@ def _post_json_with_retries(
 
 
 def _build_openai_compatible_embeddings(catalog_df: pd.DataFrame, cfg: dict) -> tuple[np.ndarray, dict]:
+    """
+    Build embeddings via an OpenAI-compatible `/v1/embeddings` endpoint.
+
+    The response is expected to contain `data=[{index, embedding}, ...]`.
+    """
     provider_cfg = cfg.get("embeddings", {}).get("providers", {}).get("openai_compatible", {})
     provider_settings = _openai_provider_settings(cfg)
     api_key = _resolve_api_key(provider_settings, provider_cfg)
@@ -394,6 +459,7 @@ def _build_openai_compatible_embeddings(catalog_df: pd.DataFrame, cfg: dict) -> 
 
 
 def _build_embeddings_for_provider(catalog_df: pd.DataFrame, cfg: dict) -> tuple[np.ndarray, dict]:
+    """Dispatch embedding building based on configured provider name."""
     provider = _canonical_provider_name(cfg.get("embeddings", {}).get("provider", "tfidf_svd"))
     if provider == "tfidf_svd":
         return _build_tfidf_svd_embeddings(catalog_df, cfg)
@@ -407,6 +473,7 @@ def _build_embeddings_for_provider(catalog_df: pd.DataFrame, cfg: dict) -> tuple
 
 
 def _embedding_index_payload(catalog_df: pd.DataFrame, metadata: dict) -> dict:
+    """Build the JSON index payload mapping embedding row indices to item_ids."""
     ordered = catalog_df[["item_id"]].drop_duplicates(subset=["item_id"]).reset_index(drop=True)
     return {
         "metadata": metadata,
@@ -418,6 +485,7 @@ def _embedding_index_payload(catalog_df: pd.DataFrame, metadata: dict) -> dict:
 
 
 def _load_item_embedding_store(artifacts_dir: Path) -> ItemEmbeddingStore | None:
+    """Load `item_embeddings.npy` + `item_embedding_index.json` into an ItemEmbeddingStore."""
     embedding_path = artifacts_dir / "item_embeddings.npy"
     index_path = artifacts_dir / "item_embedding_index.json"
     if not embedding_path.exists() or not index_path.exists():
@@ -435,6 +503,15 @@ def _load_item_embedding_store(artifacts_dir: Path) -> ItemEmbeddingStore | None
 
 
 def ensure_item_embeddings(catalog_df: pd.DataFrame, artifacts_dir: str | Path, cfg: dict) -> ItemEmbeddingStore | None:
+    """
+    Build or reuse cached item embedding artifacts and return an ItemEmbeddingStore.
+
+    Cache is considered valid only if all of these match:
+    - provider name
+    - catalog signature (item_id + embedding_text)
+    - source text recipe (which fields produced embedding_text)
+    - effective provider settings (e.g., TF-IDF params or API endpoint/model/dimensions)
+    """
     emb_cfg = cfg.get("embeddings", {})
     if not bool(emb_cfg.get("enabled", False)):
         return None
@@ -486,6 +563,7 @@ def ensure_item_embeddings(catalog_df: pd.DataFrame, artifacts_dir: str | Path, 
 
 
 def _weighted_mean(embeddings: np.ndarray, weights: np.ndarray) -> np.ndarray | None:
+    """Weighted mean of embedding rows with normalization; returns None if weights are empty."""
     if embeddings.size == 0 or len(weights) == 0:
         return None
     total_weight = float(np.sum(weights))
@@ -501,6 +579,13 @@ def build_user_embedding_profile(
     item_store: ItemEmbeddingStore | None,
     cfg: dict,
 ) -> UserEmbeddingProfile | None:
+    """
+    Build a user embedding profile from train-only interactions.
+
+    - Filters events to `date < ref_date` to prevent label leakage.
+    - Applies base weights (buy > view) and time decay (buys decay slower).
+    - Returns overall + buy-only + view-only vectors, plus recent interaction item lists.
+    """
     if item_store is None:
         return None
 
@@ -570,6 +655,14 @@ def candidate_embedding_features(
     item_store: ItemEmbeddingStore | None,
     profile: UserEmbeddingProfile | None,
 ) -> pd.DataFrame:
+    """
+    Compute embedding similarity features for discovery candidates.
+
+    Output columns are cosine-like similarities in [0,1]:
+    - sims to overall/buy/view user vectors
+    - max similarity to recent buys/views
+    - mean similarity to recent interactions
+    """
     if item_store is None or profile is None or not candidate_item_ids:
         return pd.DataFrame(
             {

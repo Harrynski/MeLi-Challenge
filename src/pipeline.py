@@ -1,5 +1,19 @@
 from __future__ import annotations
 
+"""
+End-to-end orchestration for the 5-slot recommender.
+
+High-level flow (called by `run.py`):
+1) Load config + input data (catalog + per-user events).
+2) Prepare catalog features and (optionally) item embeddings for semantic retrieval.
+3) Train/enable an optional supervised Slot-1 model (logistic/CatBoost), otherwise use heuristic Slot-1.
+4) For each user:
+   - pick Slot 1 (repurchase),
+   - retrieve + score + diversify Slots 2-5 (discovery),
+   - evaluate offline metrics for Slot 1 and discovery,
+   - write JSON artifacts (latest + per-run snapshots).
+"""
+
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +36,7 @@ except ImportError as exc:  # pragma: no cover
 
 
 def _load_cfg(cfg_path: str) -> dict:
+    """Load a YAML config file into a plain dict (empty dict on empty file)."""
     with open(cfg_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
     return cfg or {}
@@ -33,6 +48,10 @@ def _fill_top_quality(
     exclude_ids: set[int],
     k: int,
 ) -> list[int]:
+    """
+    Fill a list of item_ids up to k items by taking top `quality_prior` items
+    from the catalog, skipping duplicates and explicit excludes.
+    """
     ids = list(current_ids)
     if len(ids) >= k:
         return ids[:k]
@@ -48,6 +67,7 @@ def _fill_top_quality(
 
 
 def _make_run_artifacts_dir(base_dir: Path) -> tuple[Path, str]:
+    """Create a unique `runs/<UTC_TIMESTAMP>/` directory and return (path, run_id)."""
     runs_dir = base_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -63,6 +83,7 @@ def _make_run_artifacts_dir(base_dir: Path) -> tuple[Path, str]:
 
 
 def _write_json_outputs(base_dir: Path, run_dir: Path, filename: str, payload: dict | list) -> None:
+    """Write the same JSON payload both to stable latest path and per-run snapshot path."""
     # Keep stable top-level files for convenience while preserving each run in runs/<timestamp>/.
     for out_dir in (base_dir, run_dir):
         with (out_dir / filename).open("w", encoding="utf-8") as f:
@@ -70,12 +91,22 @@ def _write_json_outputs(base_dir: Path, run_dir: Path, filename: str, payload: d
 
 
 def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
+    """
+    Run the full offline pipeline and write artifacts under `artifacts/`.
+
+    Outputs include:
+    - `recommendations.json`: per-user 5-item carousel + explanations
+    - `metrics.json`: macro + per-user slot1/discovery metrics
+    - `retrieval_metrics.json`: candidate pool diagnostics
+    - Slot-1 model reports (when supervised paths are enabled)
+    """
     cfg = _load_cfg(cfg_path)
     if slot1_model_override:
         cfg.setdefault("slot1", {})
         cfg["slot1"] = dict(cfg["slot1"])
         cfg["slot1"]["model"] = str(slot1_model_override).strip().lower()
 
+    # Resolve paths and create a unique run directory.
     data_dir = Path(cfg.get("paths", {}).get("data_dir", "data"))
     artifacts_dir = Path(cfg.get("paths", {}).get("artifacts_dir", "artifacts"))
     artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -84,6 +115,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
     catalog_path = data_dir / cfg.get("paths", {}).get("catalog_file", "MLA_150K_2025.json")
     user_glob = cfg.get("paths", {}).get("user_glob", "user*_activity.json")
 
+    # Prepare shared catalog features and optional semantic embedding artifacts.
     raw_catalog = load_catalog_ndjson(str(catalog_path))
     catalog_df = prepare_catalog_features(raw_catalog)
     item_store = ensure_item_embeddings(catalog_df, artifacts_dir=artifacts_dir, cfg=cfg)
@@ -92,6 +124,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
     if not user_files:
         raise ValueError(f"No user files found with pattern {user_glob} in {data_dir}")
 
+    # Temporal split boundaries. All training must use dates strictly before cutoff.
     cutoff = cfg.get("split", {}).get("cutoff_date", "2025-02-01")
     eval_end = cfg.get("split", {}).get("eval_end_date", "2025-03-01")
     slot1_eval_end, slot1_supervised_cfg = resolve_slot1_eval_window(
@@ -100,6 +133,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         final_eval_end=eval_end,
     )
 
+    # Load user events and build train/eval slices for each user.
     per_user: dict[str, dict] = {}
     train_events_by_user: dict[str, pd.DataFrame] = {}
 
@@ -116,6 +150,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         }
         train_events_by_user[user_id] = train_df
 
+    # Slot 1: compute shared stats once, then optionally train a supervised rescoring model.
     slot1_stats = build_slot1_stats(train_events_by_user, catalog_df)
     slot1_model_type = str(cfg.get("slot1", {}).get("model", "heuristic")).strip().lower()
     if slot1_model_type not in {"heuristic", "logistic", "catboost"}:
@@ -143,6 +178,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
                 "Install the updated requirements and rerun the pipeline."
             )
 
+    # Emit a model report even when falling back to heuristic (for reproducibility).
     slot1_model_report = {
         "run_id": run_id,
         "requested_model": slot1_model_type,
@@ -188,7 +224,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
             payload=horizon_report,
         )
 
-    # Enrich evaluation cfg with lightweight metadata lookup for ILD.
+    # Enrich evaluation cfg with lightweight metadata lookup for ILD (titles + categories).
     item_lookup = {
         int(row.item_id): {"title": row.title, "category_id": int(row.category_id)}
         for row in catalog_df[["item_id", "title", "category_id"]].itertuples(index=False)
@@ -203,11 +239,17 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
     retrieval_rows = []
 
     for user_id, data in per_user.items():
+        # For each user:
+        # - pick Slot 1 repurchase item,
+        # - retrieve/score/rerank discovery candidates for Slots 2-5,
+        # - assemble the final 5-item carousel,
+        # - evaluate and store artifacts.
         user_train = data["train"]
         user_eval = data["eval"]
         slot1_user_eval = data.get("slot1_eval", user_eval)
         ref_date = pd.to_datetime(cutoff)
 
+        # Slot 1 candidate scoring is heuristic; supervised models (if enabled) only rescore.
         slot1_scored = score_slot1_candidates(
             user_id=user_id,
             user_train_df=user_train,
@@ -231,6 +273,11 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
             slot1_pick["explanation"]["model"] = model_name
         slot1_item = slot1_pick["item_id"]
 
+        # Slots 2-5:
+        # - build intent and (train-only) user embedding profile,
+        # - retrieve candidates (heuristic + optional semantic expansion),
+        # - compute component scores (B,C,P,Q,F) and a weighted final score,
+        # - diversify top-k with MMR to avoid near-duplicates.
         intent = build_user_intent(user_train, catalog_df, ref_date=ref_date, cfg=cfg)
         embedding_profile = build_user_embedding_profile(
             user_events_df=user_train,
@@ -260,6 +307,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
 
         discovery_items = reranked["item_id"].astype(int).tolist() if not reranked.empty else []
 
+        # Ensure we always output 5 items even if retrieval/reranking returns fewer.
         exclude_items = set(intent.get("bought_items", set()))
         if slot1_item is not None:
             exclude_items.add(int(slot1_item))
@@ -274,6 +322,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
 
         carousel = carousel[:5]
 
+        # Explainability: store per-item component contributions for slots 2-5 when available.
         discovery_explanations = []
         scored_by_item = scored.set_index("item_id") if not scored.empty else pd.DataFrame()
         for rank, item_id in enumerate(discovery_items, start=2):
@@ -304,6 +353,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
                 }
             discovery_explanations.append(comp)
 
+        # Persist recommendations + evaluation metrics.
         recommendations.append(
             {
                 "user_id": user_id,
