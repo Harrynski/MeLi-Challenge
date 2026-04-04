@@ -58,11 +58,22 @@ pip install -r requirements.txt
 python run.py --config configs/default.yaml
 ```
 
+Run logistic slot-1 with the dedicated config:
+
+```bash
+python run.py --config configs/logistic.yaml
+```
+
 Outputs:
 
 - `artifacts/recommendations.json`
 - `artifacts/metrics.json`
 - `artifacts/retrieval_metrics.json`
+- `artifacts/slot1_model_report.json`
+- `artifacts/runs/<UTC_TIMESTAMP>/recommendations.json`
+- `artifacts/runs/<UTC_TIMESTAMP>/metrics.json`
+- `artifacts/runs/<UTC_TIMESTAMP>/retrieval_metrics.json`
+- `artifacts/runs/<UTC_TIMESTAMP>/slot1_model_report.json`
 - `artifacts/item_embeddings.npy`
 - `artifacts/item_embedding_index.json`
 
@@ -174,4 +185,6 @@ List of user recommendation objects:
 - Catalog format expected: NDJSON (`MLA_150K_2025.json`).
 - User activity format expected: JSON array (`user*_activity.json`).
 - Embedding artifacts are cached under `artifacts/` and reused unless the catalog text recipe or provider settings change.
+- Every pipeline execution creates a timestamped run folder under `artifacts/runs/` so prior run outputs are preserved.
+- Logistic pipeline supports optional hyperparameter tuning (`C`, `penalty`, `solver`, `class_weight`, `max_iter`, `fit_intercept`) via the `slot1_logistic` config block.
 - The API provider batches embedding requests, uses env-based auth by default, and keeps using the same local artifact cache after the first successful build.

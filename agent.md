@@ -1,6 +1,6 @@
 # Agent Notes: Modeling Rationale
 
-This document explains why each modeling choice was made for the MeLi carousel challenge and how the design fits the provided data.
+This document explains the current modeling choices in the repo, what has been implemented, and how to run/compare the available slot-1 approaches.
 
 ## 1) Problem Framing
 
@@ -11,10 +11,21 @@ The task requires **5 personalized items per user** with asymmetric goals:
 
 Given this asymmetry, we use **two different ranking logics** instead of one monolithic model.
 
-## 2) Why Slot 1 Uses Hierarchical Repurchase Propensity
+## 2) Slot 1: Two Implemented Approaches
 
-### Choice
-A hierarchical cycle-based propensity model:
+Slot 1 now has two implementations, both active in the codebase:
+
+- `src/slot1.py`: heuristic hierarchical repurchase model.
+- `src/slot1_logistic.py`: supervised logistic baseline built on top of slot-1 heuristic features.
+
+The pipeline chooses via config:
+
+- `slot1.model: heuristic` (default in `configs/default.yaml`)
+- `slot1.model: logistic` (used in `configs/logistic.yaml`)
+
+### 2.1 Heuristic hierarchical repurchase propensity
+
+This model uses:
 
 - user-item repurchase gaps (most specific), then fallback to
 - user-category gaps, then
@@ -28,13 +39,44 @@ A hierarchical cycle-based propensity model:
 3. **Interpretability:** easy to explain in interviews and docs ("item is overdue relative to expected cycle").
 4. **Temporal behavior fit:** repurchases are naturally interval-driven.
 
-### Practical protections
+Practical protections:
 
 - dedupe same-day duplicate buys,
 - use only positive inter-buy gaps,
 - clamp estimated cycle (`mu`) into sensible bounds,
 - thresholded selection (`p >= 0.55`),
 - deterministic fallback score when confidence is low.
+
+### 2.2 Logistic regression baseline (supervised)
+
+This model is trained each run when `slot1.model=logistic`:
+
+- training rows are user-item candidates from train history,
+- labels are whether each candidate appears in future buys in eval window,
+- features reuse slot-1 timing/support signals from heuristic scoring,
+- estimator is logistic regression with class balancing.
+
+Current implementation details:
+
+- pipeline: `StandardScaler -> LogisticRegression`
+- fixed seed (`random_state=42`)
+- optional hyperparameter tuning via config (`slot1_logistic.tune`) using CV average precision.
+- tunable grid keys:
+  - `c_values`
+  - `penalties`
+  - `solvers`
+  - `class_weight_options`
+  - `max_iter_values`
+  - `fit_intercept_options`
+- invalid solver/penalty combinations are filtered before CV.
+
+Recent run note (UTC `20260404T003419Z`):
+
+- best params: `C=0.01`, `penalty=l2`, `solver=liblinear`, `class_weight=balanced`, `max_iter=500`, `fit_intercept=false`
+- best CV AP improved vs prior tuned run (`0.3339` vs `0.3298`)
+- offline macro metrics remained unchanged on this dataset (`slot1_hit@1=0.4`, `hit@4=0.4`, `recall@4=0.0391`, `ndcg@4=0.0298`, `ild@4=0.9330`)
+
+This is intentionally a strong baseline before moving to a heavier tabular model (for example CatBoost).
 
 ## 3) Why Slots 2-5 Use Retrieval + Weighted Ranking + MMR
 
@@ -79,16 +121,37 @@ Temporal split (`train < 2025-02-01`, evaluate through `2025-03-01`) was chosen 
 
 This combination captures both relevance and diversity, matching the carousel objective.
 
-## 6) Tradeoffs and Defaults
+## 6) Run Artifacts and Reproducibility
+
+Every pipeline run now writes:
+
+- stable latest files under `artifacts/`,
+- preserved snapshot files under `artifacts/runs/<UTC_TIMESTAMP>/`.
+
+Saved JSON outputs per run:
+
+- `recommendations.json`
+- `metrics.json`
+- `retrieval_metrics.json`
+- `slot1_model_report.json`
+
+The slot-1 model report records:
+
+- requested/active slot-1 model,
+- logistic training diagnostics when enabled (rows, positive rate, coefficients, intercept, tuning details).
+
+## 7) Tradeoffs and Defaults
 
 - The current approach prioritizes **robustness + explainability + reproducibility**.
 - It is intentionally not ANN/vector-DB optimized yet.
 - It is suitable for challenge delivery and easy to extend in production directions.
+- Logistic is currently a baseline and may be tied with heuristic on small data; this is expected and still useful for validation.
 
-## 7) Next Iteration Ideas
+## 8) Next Iteration Ideas
 
 - learn weights from temporal validation instead of fixed defaults,
+- add richer slot-1 labels with multiple historical cutoffs/snapshots,
 - add category-level seasonality,
 - add calibrated uncertainty for slot-1 propensity,
+- add side-by-side automated model comparison artifact (heuristic vs logistic deltas),
 - replace lexical title matching with embedding retrieval when scale requires it.
-
