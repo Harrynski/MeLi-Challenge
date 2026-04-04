@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from src.pipeline import run
+from src.slot1_catboost import CATBOOST_AVAILABLE
 
 
 class PipelineIntegrationTests(unittest.TestCase):
@@ -199,6 +200,68 @@ class PipelineIntegrationTests(unittest.TestCase):
             self.assertTrue((artifacts_dir / "retrieval_metrics.json").exists())
             self.assertGreater((artifacts_dir / "item_embeddings.npy").stat().st_size, 0)
             self.assertGreater((artifacts_dir / "item_embedding_index.json").stat().st_size, 0)
+
+    def test_pipeline_catboost_mode_runs_or_raises_clear_dependency_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg_path = Path(tmp_dir) / "test_catboost_config.yaml"
+            cfg_path.write_text(
+                "\n".join(
+                    [
+                        "paths:",
+                        "  data_dir: data",
+                        f"  artifacts_dir: {tmp_dir}/artifacts",
+                        "  catalog_file: MLA_150K_2025.json",
+                        "  user_glob: user*_activity.json",
+                        "split:",
+                        "  cutoff_date: '2025-02-01'",
+                        "  eval_end_date: '2025-03-01'",
+                        "slot1:",
+                        "  model: catboost",
+                        "  min_days_since_last_buy: 3",
+                        "  min_prob_threshold: 0.0",
+                        "slot1_catboost:",
+                        "  tune: false",
+                        "  default_iterations: 25",
+                        "  default_learning_rate: 0.1",
+                        "  default_depth: 3",
+                        "  default_l2_leaf_reg: 1.0",
+                        "  default_min_data_in_leaf: 1",
+                        "  default_auto_class_weights: Balanced",
+                        "  thread_count: 1",
+                        "discovery:",
+                        "  w_behavior: 0.20",
+                        "  w_content: 0.60",
+                        "  w_price: 0.15",
+                        "  w_quality: 0.10",
+                        "  w_freshness: 0.05",
+                        "  mmr_lambda: 0.75",
+                        "  max_same_category_in_4: 2",
+                        "  near_duplicate_title_threshold: 0.9",
+                        "  recent_window_days: 14",
+                        "  max_profile_events: 50",
+                        "  max_candidates: 1000",
+                        "  per_category_limit: 200",
+                        "  global_quality_fallback: 500",
+                        "evaluation:",
+                        "  buy_gain: 3.0",
+                        "  view_gain: 1.0",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            if not CATBOOST_AVAILABLE:
+                with self.assertRaisesRegex(RuntimeError, "catboost"):
+                    run(str(cfg_path))
+                return
+
+            run(str(cfg_path))
+
+            report_path = Path(tmp_dir) / "artifacts" / "slot1_model_report.json"
+            self.assertTrue(report_path.exists())
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["requested_model"], "catboost")
+            self.assertEqual(report["active_model"], "catboost_classifier")
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from src.embeddings import build_user_embedding_profile, ensure_item_embeddings
 from src.eval import aggregate_metrics, analyze_candidate_pool, eval_slot1, eval_slots_2_5, split_train_eval
 from src.io_utils import load_catalog_ndjson, load_user_events, prepare_catalog_features
 from src.slot1 import build_slot1_stats, score_slot1_candidates, select_slot1
+from src.slot1_catboost import train_slot1_catboost_model
 from src.slot1_logistic import score_slot1_candidates_with_model, train_slot1_logistic_model
 
 try:
@@ -109,6 +110,8 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
 
     slot1_stats = build_slot1_stats(train_events_by_user, catalog_df)
     slot1_model_type = str(cfg.get("slot1", {}).get("model", "heuristic")).strip().lower()
+    if slot1_model_type not in {"heuristic", "logistic", "catboost"}:
+        raise ValueError(f"Unsupported slot1.model '{slot1_model_type}'")
     slot1_model_bundle: dict | None = None
     if slot1_model_type == "logistic":
         slot1_model_bundle = train_slot1_logistic_model(
@@ -118,12 +121,25 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
             catalog_df=catalog_df,
             cfg=cfg,
         )
+    elif slot1_model_type == "catboost":
+        slot1_model_bundle = train_slot1_catboost_model(
+            per_user=per_user,
+            cutoff=cutoff,
+            stats=slot1_stats,
+            catalog_df=catalog_df,
+            cfg=cfg,
+        )
+        if slot1_model_bundle.get("reason") == "catboost_not_installed":
+            raise RuntimeError(
+                "slot1.model=catboost requires the 'catboost' package. "
+                "Install the updated requirements and rerun the pipeline."
+            )
 
     slot1_model_report = {
         "run_id": run_id,
         "requested_model": slot1_model_type,
         "active_model": (
-            "logistic_regression"
+            str(slot1_model_bundle.get("model_name", "supervised_model"))
             if slot1_model_bundle and bool(slot1_model_bundle.get("enabled", False))
             else "heuristic"
         ),
@@ -173,11 +189,16 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         slot1_scored = score_slot1_candidates_with_model(slot1_scored, slot1_model_bundle)
         slot1_pick = select_slot1(slot1_scored, cfg)
         if slot1_model_bundle and bool(slot1_model_bundle.get("enabled", False)):
+            model_name = str(slot1_model_bundle.get("model_name", "supervised_model"))
+            method_prefix = {
+                "logistic_regression": "logistic",
+                "catboost_classifier": "catboost",
+            }.get(model_name, "model")
             if slot1_pick["method"] == "probability":
-                slot1_pick["method"] = "logistic_probability"
+                slot1_pick["method"] = f"{method_prefix}_probability"
             elif slot1_pick["method"] == "fallback_due_freq":
-                slot1_pick["method"] = "logistic_fallback_due_freq"
-            slot1_pick["explanation"]["model"] = "logistic_regression"
+                slot1_pick["method"] = f"{method_prefix}_fallback_due_freq"
+            slot1_pick["explanation"]["model"] = model_name
         slot1_item = slot1_pick["item_id"]
 
         intent = build_user_intent(user_train, catalog_df, ref_date=ref_date, cfg=cfg)

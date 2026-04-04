@@ -2,7 +2,7 @@
 
 This repository contains a reproducible Python pipeline to build a personalized 5-item carousel per user:
 
-- **Slot 1:** repurchase propensity using a hierarchical cycle model (user-item -> user-category -> global-category -> global fallback).
+- **Slot 1:** repurchase propensity using the heuristic cycle model by default, with supervised logistic and CatBoost alternatives on the same temporal feature table.
 - **Slots 2-5:** discovery recommendations using heuristic retrieval + semantic embedding expansion + weighted scoring + MMR diversification.
 - **Offline evaluation:** temporal split with metrics for slot 1 and slots 2-5.
 
@@ -10,8 +10,7 @@ This repository contains a reproducible Python pipeline to build a personalized 
 
 We use an asymmetric two-part recommender because slot goals are different:
 
-- **Slot 1 (repurchase precision):** hierarchical repurchase propensity with fallback chain  
-  `user-item -> user-category -> global-category -> global prior`.
+- **Slot 1 (repurchase precision):** heuristic repurchase cycle features with configurable heuristic, logistic, or CatBoost ranking at inference time.
 - **Slots 2-5 (discovery relevance + variety):** candidate retrieval, weighted scoring, and MMR reranking.
 
 Why this is the final choice for this dataset:
@@ -30,8 +29,12 @@ Detailed rationale and option-by-option review:
 
 - `run.py` - CLI entrypoint.
 - `configs/default.yaml` - default configuration.
+- `configs/logistic.yaml` - logistic slot-1 baseline configuration.
+- `configs/catboost.yaml` - CatBoost slot-1 configuration.
 - `src/io_utils.py` - data loading and catalog feature preparation.
 - `src/slot1.py` - slot-1 modeling logic.
+- `src/slot1_logistic.py` - supervised logistic slot-1 baseline.
+- `src/slot1_catboost.py` - supervised CatBoost slot-1 model.
 - `src/discovery.py` - slots 2-5 retrieval/scoring/reranking.
 - `src/embeddings.py` - item embedding artifacts, train-only user embeddings, semantic similarity features.
 - `src/eval.py` - split and metrics.
@@ -63,6 +66,24 @@ Run logistic slot-1 with the dedicated config:
 ```bash
 python run.py --config configs/logistic.yaml
 ```
+
+Run CatBoost slot-1 with the dedicated config:
+
+```bash
+python run.py --config configs/catboost.yaml
+```
+
+Override the slot-1 model directly from the CLI:
+
+```bash
+python run.py --config configs/default.yaml --slot1-model catboost
+```
+
+Recent slot-1 comparison:
+
+- Logistic tuned run (`20260404T003419Z`): `slot1_hit@1=0.4`
+- CatBoost tuned run (`20260404T011958Z`): `slot1_hit@1=0.6`
+- Discovery metrics stayed unchanged in that comparison (`hit@4=0.4`, `recall@4=0.0391`, `ndcg@4=0.0298`, `ild@4=0.9330`)
 
 Outputs:
 
@@ -174,6 +195,8 @@ List of user recommendation objects:
 
 - **Temporal split:** train `< 2025-02-01`, evaluate `2025-02-01` to `2025-03-01`.
 - **Slot 1 threshold:** min `days_since_last_buy >= 3`, select if `p >= 0.55`, else fallback due+freq.
+- **Supervised slot-1 configs:** `configs/logistic.yaml` keeps the calibrated baseline, while `configs/catboost.yaml` uses `min_prob_threshold=0.0` so slot-1 selection follows the learned ranking directly.
+- **CatBoost tuning:** default config selects params by historical temporal `slot1_hit@1` across rolling monthly windows before February 2025, while still logging mean average precision for each parameter set.
 - **Embeddings:** persisted item embeddings via either local `tfidf_svd` or API-backed `openai_compatible`, train-only recency-weighted user embeddings, semantic top-`250` candidate expansion.
 - **Slots 2-5 score:**
   - `S = 0.20B + 0.60C + 0.15P + 0.10Q + 0.05F`
@@ -187,4 +210,5 @@ List of user recommendation objects:
 - Embedding artifacts are cached under `artifacts/` and reused unless the catalog text recipe or provider settings change.
 - Every pipeline execution creates a timestamped run folder under `artifacts/runs/` so prior run outputs are preserved.
 - Logistic pipeline supports optional hyperparameter tuning (`C`, `penalty`, `solver`, `class_weight`, `max_iter`, `fit_intercept`) via the `slot1_logistic` config block.
+- CatBoost pipeline supports optional hyperparameter tuning (`iterations`, `learning_rate`, `depth`, `l2_leaf_reg`, `min_data_in_leaf`, `auto_class_weights`) plus temporal validation-window selection via the `slot1_catboost` config block.
 - The API provider batches embedding requests, uses env-based auth by default, and keeps using the same local artifact cache after the first successful build.

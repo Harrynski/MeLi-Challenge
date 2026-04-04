@@ -20,6 +20,27 @@ SLOT1_FEATURE_COLUMNS = [
 ]
 
 
+def prepare_supervised_feature_frame(
+    df: pd.DataFrame,
+    feature_columns: list[str],
+    cat_feature_columns: list[str] | None = None,
+) -> pd.DataFrame:
+    cat_columns = set(cat_feature_columns or [])
+    x = df[feature_columns].copy()
+
+    for column in feature_columns:
+        if column in cat_columns:
+            x[column] = x[column].fillna("__missing__").astype(str)
+        else:
+            x[column] = (
+                pd.to_numeric(x[column], errors="coerce")
+                .replace([np.inf, -np.inf], np.nan)
+                .fillna(0.0)
+            )
+
+    return x
+
+
 def build_slot1_training_table(
     per_user: dict[str, dict],
     cutoff: str,
@@ -283,7 +304,7 @@ def train_slot1_logistic_model(
             "positive_rate": float(y.mean()),
         }
 
-    x = train_df[SLOT1_FEATURE_COLUMNS].astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    x = prepare_supervised_feature_frame(train_df, SLOT1_FEATURE_COLUMNS)
     tune_cfg = cfg.get("slot1_logistic", {})
     tune_enabled = bool(tune_cfg.get("tune", False))
     selected_params = {
@@ -344,7 +365,12 @@ def score_slot1_candidates_with_model(scored_df: pd.DataFrame, model_bundle: dic
         return scored_df
 
     feature_columns = model_bundle.get("feature_columns", SLOT1_FEATURE_COLUMNS)
-    x = scored_df[feature_columns].astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    cat_feature_columns = model_bundle.get("cat_feature_columns", [])
+    x = prepare_supervised_feature_frame(
+        scored_df,
+        feature_columns=feature_columns,
+        cat_feature_columns=cat_feature_columns,
+    )
     probs = model.predict_proba(x)[:, 1]
 
     rescored = scored_df.copy()

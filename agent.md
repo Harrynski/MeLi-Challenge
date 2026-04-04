@@ -11,17 +11,19 @@ The task requires **5 personalized items per user** with asymmetric goals:
 
 Given this asymmetry, we use **two different ranking logics** instead of one monolithic model.
 
-## 2) Slot 1: Two Implemented Approaches
+## 2) Slot 1: Three Implemented Approaches
 
-Slot 1 now has two implementations, both active in the codebase:
+Slot 1 now has three implementations, all active in the codebase:
 
 - `src/slot1.py`: heuristic hierarchical repurchase model.
 - `src/slot1_logistic.py`: supervised logistic baseline built on top of slot-1 heuristic features.
+- `src/slot1_catboost.py`: supervised CatBoost classifier on top of the same candidate/label framing.
 
 The pipeline chooses via config:
 
 - `slot1.model: heuristic` (default in `configs/default.yaml`)
 - `slot1.model: logistic` (used in `configs/logistic.yaml`)
+- `slot1.model: catboost` (used in `configs/catboost.yaml`)
 
 ### 2.1 Heuristic hierarchical repurchase propensity
 
@@ -76,7 +78,29 @@ Recent run note (UTC `20260404T003419Z`):
 - best CV AP improved vs prior tuned run (`0.3339` vs `0.3298`)
 - offline macro metrics remained unchanged on this dataset (`slot1_hit@1=0.4`, `hit@4=0.4`, `recall@4=0.0391`, `ndcg@4=0.0298`, `ild@4=0.9330`)
 
-This is intentionally a strong baseline before moving to a heavier tabular model (for example CatBoost).
+This is intentionally a strong baseline before moving to a heavier tabular model.
+
+### 2.3 CatBoost classifier (final tabular slot-1 model)
+
+This model is trained each run when `slot1.model=catboost`:
+
+- training rows reuse the same user-item candidate table and future-buy labels,
+- features include the slot-1 timing/support features plus heuristic `prob` and `due_freq_score`,
+- `category_id` is exposed as a categorical feature,
+- estimator is `CatBoostClassifier`,
+- optional hyperparameter tuning runs via config (`slot1_catboost.tune`) using rolling temporal validation on `slot1_hit@1`, with average precision retained as a logged secondary diagnostic and tie-breaker.
+
+Recent run note (UTC `20260404T011958Z`):
+
+- best params: `iterations=150`, `learning_rate=0.03`, `depth=4`, `l2_leaf_reg=3.0`, `min_data_in_leaf=1`, `auto_class_weights=null`
+- best temporal `slot1_hit@1`: `0.1333`
+- logged mean AP for the selected params: `0.1053`
+- offline macro metrics improved on the slot-1 target vs the latest logistic run:
+  - CatBoost: `slot1_hit@1=0.6`
+  - Logistic: `slot1_hit@1=0.4`
+- discovery metrics were unchanged in that comparison (`hit@4=0.4`, `recall@4=0.0391`, `ndcg@4=0.0298`, `ild@4=0.9330`)
+
+This is now the strongest slot-1 path in the repo before moving on to learning the discovery ranker.
 
 ## 3) Why Slots 2-5 Use Retrieval + Weighted Ranking + MMR
 
@@ -138,14 +162,14 @@ Saved JSON outputs per run:
 The slot-1 model report records:
 
 - requested/active slot-1 model,
-- logistic training diagnostics when enabled (rows, positive rate, coefficients, intercept, tuning details).
+- logistic or CatBoost training diagnostics when enabled (rows, positive rate, coefficients/importances, tuning details).
 
 ## 7) Tradeoffs and Defaults
 
 - The current approach prioritizes **robustness + explainability + reproducibility**.
 - It is intentionally not ANN/vector-DB optimized yet.
 - It is suitable for challenge delivery and easy to extend in production directions.
-- Logistic is currently a baseline and may be tied with heuristic on small data; this is expected and still useful for validation.
+- Logistic remains the light baseline; CatBoost is the stronger final tabular slot-1 path.
 
 ## 8) Next Iteration Ideas
 
@@ -153,5 +177,5 @@ The slot-1 model report records:
 - add richer slot-1 labels with multiple historical cutoffs/snapshots,
 - add category-level seasonality,
 - add calibrated uncertainty for slot-1 propensity,
-- add side-by-side automated model comparison artifact (heuristic vs logistic deltas),
+- add side-by-side automated model comparison artifact (heuristic vs logistic vs CatBoost deltas),
 - replace lexical title matching with embedding retrieval when scale requires it.
