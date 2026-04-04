@@ -2,7 +2,7 @@
 
 This repository contains a reproducible Python pipeline to build a personalized 5-item carousel per user:
 
-- **Slot 1:** repurchase propensity using the heuristic cycle model by default, with supervised logistic and CatBoost alternatives on the same temporal feature table.
+- **Slot 1:** repurchase propensity using the heuristic cycle model by default, with supervised logistic and CatBoost alternatives on the same temporal feature table. The CatBoost path now trains on rolling pre-holdout snapshots and compares `21`- vs `28`-day slot-1 horizons without random splits.
 - **Slots 2-5:** discovery recommendations using heuristic retrieval + semantic embedding expansion + weighted scoring + MMR diversification.
 - **Offline evaluation:** temporal split with metrics for slot 1 and slots 2-5.
 
@@ -10,7 +10,7 @@ This repository contains a reproducible Python pipeline to build a personalized 
 
 We use an asymmetric two-part recommender because slot goals are different:
 
-- **Slot 1 (repurchase precision):** heuristic repurchase cycle features with configurable heuristic, logistic, or CatBoost ranking at inference time.
+- **Slot 1 (repurchase precision):** heuristic repurchase cycle features with configurable heuristic, logistic, or CatBoost ranking at inference time, plus rolling time-series validation for the supervised CatBoost path.
 - **Slots 2-5 (discovery relevance + variety):** candidate retrieval, weighted scoring, and MMR reranking.
 
 Why this is the final choice for this dataset:
@@ -35,6 +35,7 @@ Detailed rationale and option-by-option review:
 - `src/slot1.py` - slot-1 modeling logic.
 - `src/slot1_logistic.py` - supervised logistic slot-1 baseline.
 - `src/slot1_catboost.py` - supervised CatBoost slot-1 model.
+- `src/slot1_supervised.py` - shared rolling snapshot and horizon helpers for supervised slot-1 flows.
 - `src/discovery.py` - slots 2-5 retrieval/scoring/reranking.
 - `src/embeddings.py` - item embedding artifacts, train-only user embeddings, semantic similarity features.
 - `src/eval.py` - split and metrics.
@@ -79,7 +80,7 @@ Override the slot-1 model directly from the CLI:
 python run.py --config configs/default.yaml --slot1-model catboost
 ```
 
-Recent slot-1 comparison:
+Historical slot-1 comparison before the rolling-snapshot redesign:
 
 - Logistic tuned run (`20260404T003419Z`): `slot1_hit@1=0.4`
 - CatBoost tuned run (`20260404T011958Z`): `slot1_hit@1=0.6`
@@ -91,10 +92,12 @@ Outputs:
 - `artifacts/metrics.json`
 - `artifacts/retrieval_metrics.json`
 - `artifacts/slot1_model_report.json`
+- `artifacts/slot1_horizon_report.json`
 - `artifacts/runs/<UTC_TIMESTAMP>/recommendations.json`
 - `artifacts/runs/<UTC_TIMESTAMP>/metrics.json`
 - `artifacts/runs/<UTC_TIMESTAMP>/retrieval_metrics.json`
 - `artifacts/runs/<UTC_TIMESTAMP>/slot1_model_report.json`
+- `artifacts/runs/<UTC_TIMESTAMP>/slot1_horizon_report.json`
 - `artifacts/item_embeddings.npy`
 - `artifacts/item_embedding_index.json`
 
@@ -187,16 +190,33 @@ List of user recommendation objects:
     "recall@4": 0.1,
     "ndcg@4": 0.28,
     "ild@4": 0.52
-  }
+  },
+  "run_id": "20260404T000000Z",
+  "slot1_horizon_days": 28,
+  "slot1_eval_end_date": "2025-03-01",
+  "configured_horizon_days": 28,
+  "recommended_horizon_days": 21
 }
 ```
+
+### `artifacts/slot1_horizon_report.json`
+
+CatBoost rolling-validation summary with:
+
+- configured vs recommended horizon,
+- per-horizon forward-chaining fold metrics,
+- selected params for each horizon,
+- leakage-boundary metadata for the final February 2025 holdout.
 
 ## Default Modeling Choices
 
 - **Temporal split:** train `< 2025-02-01`, evaluate `2025-02-01` to `2025-03-01`.
+- **Slot 1 supervised windowing:** `slot1_supervised` controls a horizon-specific label window `[cutoff_date, cutoff_date + label_horizon_days)`, defaulting to `28` days.
+- **Slot 1 final evaluation:** discovery still uses the full February 2025 holdout month, while slot-1 metrics use the configured shorter horizon window.
 - **Slot 1 threshold:** min `days_since_last_buy >= 3`, select if `p >= 0.55`, else fallback due+freq.
 - **Supervised slot-1 configs:** `configs/logistic.yaml` keeps the calibrated baseline, while `configs/catboost.yaml` uses `min_prob_threshold=0.0` so slot-1 selection follows the learned ranking directly.
-- **CatBoost tuning:** default config selects params by historical temporal `slot1_hit@1` across rolling monthly windows before February 2025, while still logging mean average precision for each parameter set.
+- **CatBoost training:** final CatBoost fit is trained only on monthly snapshots whose label windows end before `2025-02-01`.
+- **CatBoost tuning:** default config compares `21`- and `28`-day horizons with forward-chaining temporal validation, selects params by historical `slot1_hit@1`, and still logs mean average precision for each parameter set.
 - **Embeddings:** persisted item embeddings via either local `tfidf_svd` or API-backed `openai_compatible`, train-only recency-weighted user embeddings, semantic top-`250` candidate expansion.
 - **Slots 2-5 score:**
   - `S = 0.20B + 0.60C + 0.15P + 0.10Q + 0.05F`
@@ -210,5 +230,6 @@ List of user recommendation objects:
 - Embedding artifacts are cached under `artifacts/` and reused unless the catalog text recipe or provider settings change.
 - Every pipeline execution creates a timestamped run folder under `artifacts/runs/` so prior run outputs are preserved.
 - Logistic pipeline supports optional hyperparameter tuning (`C`, `penalty`, `solver`, `class_weight`, `max_iter`, `fit_intercept`) via the `slot1_logistic` config block.
-- CatBoost pipeline supports optional hyperparameter tuning (`iterations`, `learning_rate`, `depth`, `l2_leaf_reg`, `min_data_in_leaf`, `auto_class_weights`) plus temporal validation-window selection via the `slot1_catboost` config block.
+- CatBoost pipeline supports optional hyperparameter tuning (`iterations`, `learning_rate`, `depth`, `l2_leaf_reg`, `min_data_in_leaf`, `auto_class_weights`) via the `slot1_catboost` config block, while `slot1_supervised` controls horizon selection, snapshot dates, and time-series validation boundaries.
+- The CatBoost horizon report keeps the configured final horizon manual; the pipeline logs the recommended horizon but does not automatically switch to it.
 - The API provider batches embedding requests, uses env-based auth by default, and keeps using the same local artifact cache after the first successful build.

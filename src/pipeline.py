@@ -13,6 +13,7 @@ from src.io_utils import load_catalog_ndjson, load_user_events, prepare_catalog_
 from src.slot1 import build_slot1_stats, score_slot1_candidates, select_slot1
 from src.slot1_catboost import train_slot1_catboost_model
 from src.slot1_logistic import score_slot1_candidates_with_model, train_slot1_logistic_model
+from src.slot1_supervised import resolve_slot1_eval_window
 
 try:
     import yaml
@@ -93,6 +94,11 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
 
     cutoff = cfg.get("split", {}).get("cutoff_date", "2025-02-01")
     eval_end = cfg.get("split", {}).get("eval_end_date", "2025-03-01")
+    slot1_eval_end, slot1_supervised_cfg = resolve_slot1_eval_window(
+        cfg=cfg,
+        final_cutoff=cutoff,
+        final_eval_end=eval_end,
+    )
 
     per_user: dict[str, dict] = {}
     train_events_by_user: dict[str, pd.DataFrame] = {}
@@ -101,10 +107,12 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         user_id = user_file.stem.split("_")[0]
         events = load_user_events(str(user_file), user_id=user_id)
         train_df, eval_df = split_train_eval(events, cutoff=cutoff, eval_end=eval_end)
+        _, slot1_eval_df = split_train_eval(events, cutoff=cutoff, eval_end=slot1_eval_end)
         per_user[user_id] = {
             "events": events,
             "train": train_df,
             "eval": eval_df,
+            "slot1_eval": slot1_eval_df,
         }
         train_events_by_user[user_id] = train_df
 
@@ -149,15 +157,36 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
             {
                 k: v
                 for k, v in slot1_model_bundle.items()
-                if k not in {"model"}
+                if k not in {"model", "horizon_report"}
             }
         )
+    slot1_model_report.update(
+        {
+            "slot1_horizon_days": int(slot1_supervised_cfg["label_horizon_days"]),
+            "slot1_eval_end_date": slot1_eval_end,
+            "configured_horizon_days": int(slot1_supervised_cfg["label_horizon_days"]),
+            "recommended_horizon_days": int(
+                slot1_model_bundle.get("recommended_horizon_days", slot1_supervised_cfg["label_horizon_days"])
+            )
+            if slot1_model_bundle
+            else int(slot1_supervised_cfg["label_horizon_days"]),
+        }
+    )
     _write_json_outputs(
         base_dir=artifacts_dir,
         run_dir=run_artifacts_dir,
         filename="slot1_model_report.json",
         payload=slot1_model_report,
     )
+    if slot1_model_bundle and isinstance(slot1_model_bundle.get("horizon_report"), dict):
+        horizon_report = dict(slot1_model_bundle["horizon_report"])
+        horizon_report["run_id"] = run_id
+        _write_json_outputs(
+            base_dir=artifacts_dir,
+            run_dir=run_artifacts_dir,
+            filename="slot1_horizon_report.json",
+            payload=horizon_report,
+        )
 
     # Enrich evaluation cfg with lightweight metadata lookup for ILD.
     item_lookup = {
@@ -176,6 +205,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
     for user_id, data in per_user.items():
         user_train = data["train"]
         user_eval = data["eval"]
+        slot1_user_eval = data.get("slot1_eval", user_eval)
         ref_date = pd.to_datetime(cutoff)
 
         slot1_scored = score_slot1_candidates(
@@ -288,7 +318,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
             }
         )
 
-        slot1_metrics = eval_slot1(slot1_item, user_eval)
+        slot1_metrics = eval_slot1(slot1_item, slot1_user_eval)
         slot2_5_metrics = eval_slots_2_5(discovery_items, user_eval, eval_cfg)
         retrieval_metrics = analyze_candidate_pool(candidates, scored, user_eval)
 
@@ -311,6 +341,12 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
 
     metrics_payload = aggregate_metrics(metric_rows)
     metrics_payload["run_id"] = run_id
+    metrics_payload["slot1_horizon_days"] = int(slot1_supervised_cfg["label_horizon_days"])
+    metrics_payload["slot1_eval_end_date"] = slot1_eval_end
+    metrics_payload["configured_horizon_days"] = int(slot1_supervised_cfg["label_horizon_days"])
+    metrics_payload["recommended_horizon_days"] = int(
+        slot1_model_bundle.get("recommended_horizon_days", slot1_supervised_cfg["label_horizon_days"])
+    ) if slot1_model_bundle else int(slot1_supervised_cfg["label_horizon_days"])
     _write_json_outputs(
         base_dir=artifacts_dir,
         run_dir=run_artifacts_dir,

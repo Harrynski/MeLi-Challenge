@@ -36,7 +36,7 @@ def split_train_eval(events_df: pd.DataFrame, cutoff: str, eval_end: str) -> tup
     eval_end_ts = pd.to_datetime(eval_end)
 
     train = ev[ev["date"] < cutoff_ts].copy().reset_index(drop=True)
-    eval_df = ev[(ev["date"] >= cutoff_ts) & (ev["date"] <= eval_end_ts)].copy().reset_index(drop=True)
+    eval_df = ev[(ev["date"] >= cutoff_ts) & (ev["date"] < eval_end_ts)].copy().reset_index(drop=True)
     return train, eval_df
 
 

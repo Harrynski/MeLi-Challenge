@@ -18,6 +18,21 @@ SLOT1_FEATURE_COLUMNS = [
     "recency_decay",
     "buy_days",
 ]
+SLOT1_TRAINING_TABLE_COLUMNS = [
+    "user_id",
+    "snapshot_date",
+    "label_end_date",
+    "horizon_days",
+    "fold_id",
+    "fold_role",
+    "item_id",
+    "category_id",
+    "last_buy_date",
+    *SLOT1_FEATURE_COLUMNS,
+    "prob",
+    "due_freq_score",
+    "label",
+]
 
 
 def prepare_supervised_feature_frame(
@@ -47,8 +62,13 @@ def build_slot1_training_table(
     stats: dict,
     catalog_df: pd.DataFrame,
     cfg: dict,
+    label_end: str | None = None,
+    horizon_days: int | None = None,
+    fold_id: str | None = None,
+    fold_role: str | None = None,
 ) -> pd.DataFrame:
     ref_date = pd.to_datetime(cutoff)
+    label_end_ts = pd.to_datetime(label_end) if label_end else pd.NaT
     rows = []
 
     for user_id, data in per_user.items():
@@ -74,23 +94,17 @@ def build_slot1_training_table(
         labeled = scored.copy()
         labeled["user_id"] = str(user_id)
         labeled["snapshot_date"] = ref_date
+        labeled["label_end_date"] = label_end_ts
+        labeled["horizon_days"] = horizon_days
+        labeled["fold_id"] = fold_id
+        labeled["fold_role"] = fold_role
         labeled["label"] = labeled["item_id"].astype(int).isin(future_buys).astype(int)
         rows.append(labeled)
 
     if not rows:
-        return pd.DataFrame(
-            columns=[
-                "user_id",
-                "snapshot_date",
-                "item_id",
-                *SLOT1_FEATURE_COLUMNS,
-                "prob",
-                "due_freq_score",
-                "label",
-            ]
-        )
+        return pd.DataFrame(columns=SLOT1_TRAINING_TABLE_COLUMNS)
 
-    return pd.concat(rows, ignore_index=True)
+    return pd.concat(rows, ignore_index=True).reindex(columns=SLOT1_TRAINING_TABLE_COLUMNS)
 
 
 def _normalize_class_weight(value: object) -> str | dict | None:

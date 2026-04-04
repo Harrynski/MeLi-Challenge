@@ -13,10 +13,18 @@ slot1:
   min_days_since_last_buy: 3
   min_prob_threshold: 0.0
 
+slot1_supervised:
+  label_horizon_days: 28
+  horizon_grid_days: [21, 28]
+  snapshot_start_date: "2024-06-01"
+  validation_start_date: "2024-09-01"
+  snapshot_cadence: monthly
+  candidate_pool: repeat_only
+  selection_metric: slot1_hit@1
+  tie_break_metric: average_precision
+
 slot1_catboost:
   tune: true
-  tuning_objective: slot1_hit_at_1
-  cv_folds: 3
   thread_count: 1
   iterations_values: [150, 300]
   learning_rate_values: [0.03, 0.1]
@@ -24,15 +32,6 @@ slot1_catboost:
   l2_leaf_reg_values: [1.0, 3.0]
   min_data_in_leaf_values: [1, 5]
   auto_class_weights_options: ["Balanced", null]
-  validation_windows:
-    - cutoff_date: "2024-10-01"
-      eval_end_date: "2024-10-31"
-    - cutoff_date: "2024-11-01"
-      eval_end_date: "2024-11-30"
-    - cutoff_date: "2024-12-01"
-      eval_end_date: "2024-12-31"
-    - cutoff_date: "2025-01-01"
-      eval_end_date: "2025-01-31"
 
 discovery:
   w_behavior: 0.20

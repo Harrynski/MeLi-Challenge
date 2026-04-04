@@ -5,15 +5,16 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from sklearn.metrics import average_precision_score
-from sklearn.model_selection import ParameterGrid, StratifiedKFold
+from sklearn.model_selection import ParameterGrid
 
-from src.eval import eval_slot1, split_train_eval
-from src.slot1 import build_slot1_stats, score_slot1_candidates, select_slot1
-from src.slot1_logistic import (
-    SLOT1_FEATURE_COLUMNS,
-    build_slot1_training_table,
-    prepare_supervised_feature_frame,
-    score_slot1_candidates_with_model,
+from src.eval import eval_slot1
+from src.slot1 import score_slot1_candidates, select_slot1
+from src.slot1_logistic import prepare_supervised_feature_frame, score_slot1_candidates_with_model
+from src.slot1_supervised import (
+    build_forward_chaining_slot1_folds,
+    build_slot1_supervised_snapshots,
+    combine_snapshot_training_tables,
+    resolve_slot1_supervised_cfg,
 )
 
 try:
@@ -27,7 +28,13 @@ except ImportError as exc:  # pragma: no cover - optional dependency
 
 CATBOOST_AVAILABLE = CatBoostClassifier is not None
 CATBOOST_FEATURE_COLUMNS = [
-    *SLOT1_FEATURE_COLUMNS,
+    "days_since_last_buy",
+    "mu_cycle_days",
+    "overdue_ratio",
+    "timing_fit",
+    "support_strength",
+    "recency_decay",
+    "buy_days",
     "prob",
     "due_freq_score",
     "category_id",
@@ -47,18 +54,6 @@ def _cat_feature_indices(feature_columns: list[str], cat_feature_columns: list[s
     return [feature_columns.index(column) for column in cat_feature_columns if column in feature_columns]
 
 
-def _normalize_tuning_objective(value: object) -> str:
-    normalized = str(value or "average_precision").strip().lower()
-    aliases = {
-        "ap": "average_precision",
-        "average_precision": "average_precision",
-        "slot1_hit@1": "slot1_hit@1",
-        "slot1_hit_at_1": "slot1_hit@1",
-        "hit@1": "slot1_hit@1",
-    }
-    return aliases.get(normalized, "average_precision")
-
-
 def _safe_average_precision(y_true: pd.Series, probs: np.ndarray) -> float | None:
     if pd.Series(y_true).nunique() < 2:
         return None
@@ -66,84 +61,10 @@ def _safe_average_precision(y_true: pd.Series, probs: np.ndarray) -> float | Non
 
 
 def _mean_or_none(values: list[float | None]) -> float | None:
-    present = [float(v) for v in values if v is not None]
+    present = [float(value) for value in values if value is not None]
     if not present:
         return None
     return float(np.mean(present))
-
-
-def _get_full_user_events(data: dict) -> pd.DataFrame:
-    events = data.get("events")
-    if isinstance(events, pd.DataFrame) and not events.empty:
-        return events.copy()
-
-    parts = []
-    for key in ("train", "eval"):
-        part = data.get(key)
-        if isinstance(part, pd.DataFrame) and not part.empty:
-            parts.append(part.copy())
-    if not parts:
-        return pd.DataFrame()
-
-    combined = pd.concat(parts, ignore_index=True)
-    if "date" in combined.columns:
-        combined["date"] = pd.to_datetime(combined["date"], errors="coerce")
-        combined = combined.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
-    return combined
-
-
-def _build_temporal_validation_snapshots(
-    per_user: dict[str, dict],
-    catalog_df: pd.DataFrame,
-    cfg: dict,
-) -> list[dict]:
-    tune_cfg = cfg.get("slot1_catboost", {})
-    windows = tune_cfg.get("validation_windows", [])
-    if not isinstance(windows, list):
-        return []
-
-    snapshots: list[dict] = []
-    for window in windows:
-        if not isinstance(window, dict):
-            continue
-
-        cutoff = str(window.get("cutoff_date", "")).strip()
-        eval_end = str(window.get("eval_end_date", "")).strip()
-        if not cutoff or not eval_end:
-            continue
-
-        snapshot_per_user: dict[str, dict] = {}
-        train_events_by_user: dict[str, pd.DataFrame] = {}
-        for user_id, data in per_user.items():
-            events = _get_full_user_events(data)
-            train_df, eval_df = split_train_eval(events, cutoff=cutoff, eval_end=eval_end)
-            snapshot_per_user[user_id] = {
-                "events": events,
-                "train": train_df,
-                "eval": eval_df,
-            }
-            train_events_by_user[user_id] = train_df
-
-        snapshot_stats = build_slot1_stats(train_events_by_user, catalog_df)
-        snapshot_train_df = build_slot1_training_table(
-            per_user=snapshot_per_user,
-            cutoff=cutoff,
-            stats=snapshot_stats,
-            catalog_df=catalog_df,
-            cfg=cfg,
-        )
-
-        snapshots.append(
-            {
-                "cutoff_date": cutoff,
-                "eval_end_date": eval_end,
-                "per_user": snapshot_per_user,
-                "stats": snapshot_stats,
-                "training_table": snapshot_train_df,
-            }
-        )
-
-    return snapshots
 
 
 def _build_model(
@@ -177,13 +98,13 @@ def _build_model(
     )
 
 
-def _build_tuning_grid(tune_cfg: dict) -> list[dict]:
-    iterations_values = tune_cfg.get("iterations_values", [150, 300])
-    learning_rate_values = tune_cfg.get("learning_rate_values", [0.03, 0.1])
-    depth_values = tune_cfg.get("depth_values", [4, 6])
-    l2_leaf_reg_values = tune_cfg.get("l2_leaf_reg_values", [1.0, 3.0])
-    min_data_in_leaf_values = tune_cfg.get("min_data_in_leaf_values", [1, 5])
-    auto_class_weights_options = tune_cfg.get("auto_class_weights_options", ["Balanced"])
+def _build_tuning_grid(model_cfg: dict) -> list[dict[str, Any]]:
+    iterations_values = model_cfg.get("iterations_values", [150, 300])
+    learning_rate_values = model_cfg.get("learning_rate_values", [0.03, 0.1])
+    depth_values = model_cfg.get("depth_values", [4, 6])
+    l2_leaf_reg_values = model_cfg.get("l2_leaf_reg_values", [1.0, 3.0])
+    min_data_in_leaf_values = model_cfg.get("min_data_in_leaf_values", [1, 5])
+    auto_class_weights_options = model_cfg.get("auto_class_weights_options", ["Balanced"])
 
     if not isinstance(iterations_values, list):
         iterations_values = [iterations_values]
@@ -209,7 +130,7 @@ def _build_tuning_grid(tune_cfg: dict) -> list[dict]:
         }
     )
 
-    grid: list[dict] = []
+    grid: list[dict[str, Any]] = []
     for params in raw_grid:
         grid.append(
             {
@@ -224,318 +145,313 @@ def _build_tuning_grid(tune_cfg: dict) -> list[dict]:
     return grid
 
 
-def _default_catboost_params(thread_count: int) -> dict:
+def _default_catboost_params(thread_count: int, model_cfg: dict) -> dict[str, Any]:
     return {
-        "iterations": 300,
-        "learning_rate": 0.05,
-        "depth": 5,
-        "l2_leaf_reg": 3.0,
-        "min_data_in_leaf": 1,
-        "auto_class_weights": "Balanced",
-        "thread_count": thread_count,
+        "iterations": int(model_cfg.get("default_iterations", 300)),
+        "learning_rate": float(model_cfg.get("default_learning_rate", 0.05)),
+        "depth": int(model_cfg.get("default_depth", 5)),
+        "l2_leaf_reg": float(model_cfg.get("default_l2_leaf_reg", 3.0)),
+        "min_data_in_leaf": int(model_cfg.get("default_min_data_in_leaf", 1)),
+        "auto_class_weights": _normalize_auto_class_weights(model_cfg.get("default_auto_class_weights", "Balanced")),
+        "thread_count": int(thread_count),
     }
 
 
-def _tune_model_params_by_average_precision(
-    x: pd.DataFrame,
-    y: pd.Series,
-    param_grid: list[dict],
-    cv_folds: int,
-    thread_count: int,
-) -> tuple[dict, dict]:
-    default_params = _default_catboost_params(thread_count)
-    if not param_grid:
-        return default_params, {"tuned": False, "reason": "no_valid_param_combinations"}
-
-    cv = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=42)
-    best_params: dict | None = None
-    best_score = float("-inf")
-    cv_scores_by_params: list[dict] = []
-
-    for params in param_grid:
-        fold_scores: list[float] = []
-        for train_idx, valid_idx in cv.split(x, y):
-            x_train = x.iloc[train_idx]
-            x_valid = x.iloc[valid_idx]
-            y_train = y.iloc[train_idx]
-            y_valid = y.iloc[valid_idx]
-
-            model = _build_model(
-                feature_columns=CATBOOST_FEATURE_COLUMNS,
-                cat_feature_columns=CATBOOST_CAT_FEATURE_COLUMNS,
-                iterations=int(params["iterations"]),
-                learning_rate=float(params["learning_rate"]),
-                depth=int(params["depth"]),
-                l2_leaf_reg=float(params["l2_leaf_reg"]),
-                min_data_in_leaf=int(params["min_data_in_leaf"]),
-                auto_class_weights=params["auto_class_weights"],
-                thread_count=thread_count,
-            )
-            model.fit(x_train, y_train)
-            valid_probs = model.predict_proba(x_valid)[:, 1]
-            ap = _safe_average_precision(y_valid, valid_probs)
-            if ap is not None:
-                fold_scores.append(ap)
-
-        if not fold_scores:
-            continue
-
-        mean_score = float(np.mean(fold_scores))
-        cv_scores_by_params.append(
-            {
-                "params": {
-                    "iterations": int(params["iterations"]),
-                    "learning_rate": float(params["learning_rate"]),
-                    "depth": int(params["depth"]),
-                    "l2_leaf_reg": float(params["l2_leaf_reg"]),
-                    "min_data_in_leaf": int(params["min_data_in_leaf"]),
-                    "auto_class_weights": params["auto_class_weights"],
-                },
-                "score": mean_score,
-                "selection_metric": "average_precision",
-                "average_precision": mean_score,
-            }
-        )
-        if mean_score > best_score:
-            best_score = mean_score
-            best_params = dict(params)
-
-    if best_params is None:
-        return default_params, {"tuned": False, "reason": "no_successful_param_evaluations"}
-
-    best_params["thread_count"] = thread_count
-    return best_params, {
-        "tuned": True,
-        "cv_folds": cv_folds,
-        "cv_metric": "average_precision",
-        "selection_metric": "average_precision",
-        "cv_scores_by_params": cv_scores_by_params,
-        "best_params": {
-            "iterations": int(best_params["iterations"]),
-            "learning_rate": float(best_params["learning_rate"]),
-            "depth": int(best_params["depth"]),
-            "l2_leaf_reg": float(best_params["l2_leaf_reg"]),
-            "min_data_in_leaf": int(best_params["min_data_in_leaf"]),
-            "auto_class_weights": best_params["auto_class_weights"],
-        },
-        "best_cv_score": float(best_score),
-        "best_average_precision": float(best_score),
+def _params_for_report(params: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "iterations": int(params["iterations"]),
+        "learning_rate": float(params["learning_rate"]),
+        "depth": int(params["depth"]),
+        "l2_leaf_reg": float(params["l2_leaf_reg"]),
+        "min_data_in_leaf": int(params["min_data_in_leaf"]),
+        "auto_class_weights": params["auto_class_weights"],
     }
 
 
-def _tune_model_params_by_temporal_slot1_hit(
-    per_user: dict[str, dict],
+def _train_model_for_params(train_df: pd.DataFrame, params: dict[str, Any]) -> tuple[Any, pd.Series]:
+    y_train = train_df["label"].astype(int)
+    x_train = prepare_supervised_feature_frame(
+        train_df,
+        feature_columns=CATBOOST_FEATURE_COLUMNS,
+        cat_feature_columns=CATBOOST_CAT_FEATURE_COLUMNS,
+    )
+    model = _build_model(
+        feature_columns=CATBOOST_FEATURE_COLUMNS,
+        cat_feature_columns=CATBOOST_CAT_FEATURE_COLUMNS,
+        iterations=int(params["iterations"]),
+        learning_rate=float(params["learning_rate"]),
+        depth=int(params["depth"]),
+        l2_leaf_reg=float(params["l2_leaf_reg"]),
+        min_data_in_leaf=int(params["min_data_in_leaf"]),
+        auto_class_weights=params["auto_class_weights"],
+        thread_count=int(params["thread_count"]),
+    )
+    model.fit(x_train, y_train)
+    return model, y_train
+
+
+def _evaluate_param_set_on_temporal_folds(
+    folds: list[dict[str, Any]],
     catalog_df: pd.DataFrame,
     cfg: dict,
-    param_grid: list[dict],
-    thread_count: int,
-) -> tuple[dict, dict]:
-    default_params = _default_catboost_params(thread_count)
-    if not param_grid:
-        return default_params, {"tuned": False, "reason": "no_valid_param_combinations"}
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    fold_metrics: list[dict[str, Any]] = []
 
-    snapshots = _build_temporal_validation_snapshots(per_user=per_user, catalog_df=catalog_df, cfg=cfg)
-    if len(snapshots) < 2:
-        return default_params, {"tuned": False, "reason": "insufficient_temporal_validation_windows"}
-
-    best_params: dict | None = None
-    best_primary = float("-inf")
-    best_secondary = float("-inf")
-    cv_scores_by_params: list[dict] = []
-
-    for params in param_grid:
-        window_metrics: list[dict] = []
-
-        for valid_snapshot_idx in range(1, len(snapshots)):
-            train_tables = [
-                snap["training_table"]
-                for snap in snapshots[:valid_snapshot_idx]
-                if not snap["training_table"].empty and snap["training_table"]["label"].nunique() >= 2
-            ]
-            if not train_tables:
-                continue
-
-            train_df = pd.concat(train_tables, ignore_index=True)
-            y_train = train_df["label"].astype(int)
-            if y_train.nunique() < 2:
-                continue
-
-            x_train = prepare_supervised_feature_frame(
-                train_df,
-                feature_columns=CATBOOST_FEATURE_COLUMNS,
-                cat_feature_columns=CATBOOST_CAT_FEATURE_COLUMNS,
-            )
-
-            model = _build_model(
-                feature_columns=CATBOOST_FEATURE_COLUMNS,
-                cat_feature_columns=CATBOOST_CAT_FEATURE_COLUMNS,
-                iterations=int(params["iterations"]),
-                learning_rate=float(params["learning_rate"]),
-                depth=int(params["depth"]),
-                l2_leaf_reg=float(params["l2_leaf_reg"]),
-                min_data_in_leaf=int(params["min_data_in_leaf"]),
-                auto_class_weights=params["auto_class_weights"],
-                thread_count=thread_count,
-            )
-            model.fit(x_train, y_train)
-
-            valid_snapshot = snapshots[valid_snapshot_idx]
-            valid_df = valid_snapshot["training_table"]
-            valid_ap: float | None = None
-            if not valid_df.empty:
-                x_valid = prepare_supervised_feature_frame(
-                    valid_df,
-                    feature_columns=CATBOOST_FEATURE_COLUMNS,
-                    cat_feature_columns=CATBOOST_CAT_FEATURE_COLUMNS,
-                )
-                y_valid = valid_df["label"].astype(int)
-                valid_probs = model.predict_proba(x_valid)[:, 1]
-                valid_ap = _safe_average_precision(y_valid, valid_probs)
-
-            model_bundle = {
-                "enabled": True,
-                "model": model,
-                "feature_columns": CATBOOST_FEATURE_COLUMNS,
-                "cat_feature_columns": CATBOOST_CAT_FEATURE_COLUMNS,
-            }
-            user_hits: list[float] = []
-            for user_id, user_data in valid_snapshot["per_user"].items():
-                user_train = user_data.get("train", pd.DataFrame())
-                user_eval = user_data.get("eval", pd.DataFrame())
-                ref_date = pd.to_datetime(valid_snapshot["cutoff_date"])
-
-                scored = score_slot1_candidates(
-                    user_id=user_id,
-                    user_train_df=user_train,
-                    ref_date=ref_date,
-                    stats=valid_snapshot["stats"],
-                    catalog_df=catalog_df,
-                    cfg=cfg,
-                )
-                rescored = score_slot1_candidates_with_model(scored, model_bundle)
-                pick = select_slot1(rescored, cfg)
-                slot1_metrics = eval_slot1(pick["item_id"], user_eval)
-                user_hits.append(float(slot1_metrics["slot1_hit@1"]))
-
-            mean_hit = float(np.mean(user_hits)) if user_hits else 0.0
-            window_metrics.append(
+    for fold in folds:
+        train_df = combine_snapshot_training_tables(
+            snapshots=fold["train_snapshots"],
+            fold_id=fold["fold_id"],
+            fold_role="train",
+        )
+        validation_df = combine_snapshot_training_tables(
+            snapshots=[fold["validation_snapshot"]],
+            fold_id=fold["fold_id"],
+            fold_role="validation",
+        )
+        y_train = train_df["label"].astype(int) if not train_df.empty else pd.Series(dtype=int)
+        if train_df.empty or y_train.nunique() < 2:
+            fold_metrics.append(
                 {
-                    "cutoff_date": valid_snapshot["cutoff_date"],
-                    "eval_end_date": valid_snapshot["eval_end_date"],
-                    "slot1_hit@1": mean_hit,
-                    "average_precision": valid_ap,
+                    "fold_id": fold["fold_id"],
+                    "validation_cutoff_date": fold["validation_cutoff_date"],
+                    "label_end_date": fold["label_end_date"],
+                    "slot1_hit@1": None,
+                    "average_precision": None,
                     "train_rows": int(len(train_df)),
-                    "validation_rows": int(len(valid_df)),
+                    "validation_rows": int(len(validation_df)),
+                    "train_snapshot_count": int(len(fold["train_snapshots"])),
+                    "validation_snapshot_count": 1,
+                    "reason": "insufficient_binary_training_data",
                 }
             )
-
-        mean_hit = _mean_or_none([metric["slot1_hit@1"] for metric in window_metrics])
-        mean_ap = _mean_or_none([metric["average_precision"] for metric in window_metrics])
-        if mean_hit is None:
             continue
 
-        cv_scores_by_params.append(
+        model, fitted_y_train = _train_model_for_params(train_df, params)
+        valid_ap: float | None = None
+        if not validation_df.empty:
+            x_valid = prepare_supervised_feature_frame(
+                validation_df,
+                feature_columns=CATBOOST_FEATURE_COLUMNS,
+                cat_feature_columns=CATBOOST_CAT_FEATURE_COLUMNS,
+            )
+            valid_probs = model.predict_proba(x_valid)[:, 1]
+            valid_ap = _safe_average_precision(validation_df["label"].astype(int), valid_probs)
+
+        model_bundle = {
+            "enabled": True,
+            "model": model,
+            "feature_columns": CATBOOST_FEATURE_COLUMNS,
+            "cat_feature_columns": CATBOOST_CAT_FEATURE_COLUMNS,
+        }
+        user_hits: list[float] = []
+        validation_snapshot = fold["validation_snapshot"]
+        ref_date = pd.to_datetime(validation_snapshot["cutoff_date"])
+        for user_id, user_data in validation_snapshot["per_user"].items():
+            scored = score_slot1_candidates(
+                user_id=user_id,
+                user_train_df=user_data.get("train", pd.DataFrame()),
+                ref_date=ref_date,
+                stats=validation_snapshot["stats"],
+                catalog_df=catalog_df,
+                cfg=cfg,
+            )
+            rescored = score_slot1_candidates_with_model(scored, model_bundle)
+            pick = select_slot1(rescored, cfg)
+            slot1_metrics = eval_slot1(pick["item_id"], user_data.get("eval", pd.DataFrame()))
+            user_hits.append(float(slot1_metrics["slot1_hit@1"]))
+
+        mean_hit = float(np.mean(user_hits)) if user_hits else 0.0
+        fold_metrics.append(
             {
-                "params": {
-                    "iterations": int(params["iterations"]),
-                    "learning_rate": float(params["learning_rate"]),
-                    "depth": int(params["depth"]),
-                    "l2_leaf_reg": float(params["l2_leaf_reg"]),
-                    "min_data_in_leaf": int(params["min_data_in_leaf"]),
-                    "auto_class_weights": params["auto_class_weights"],
-                },
-                "score": mean_hit,
-                "selection_metric": "slot1_hit@1",
+                "fold_id": fold["fold_id"],
+                "validation_cutoff_date": fold["validation_cutoff_date"],
+                "label_end_date": fold["label_end_date"],
                 "slot1_hit@1": mean_hit,
-                "average_precision": mean_ap,
-                "window_metrics": window_metrics,
+                "average_precision": valid_ap,
+                "train_rows": int(len(train_df)),
+                "validation_rows": int(len(validation_df)),
+                "train_snapshot_count": int(len(fold["train_snapshots"])),
+                "validation_snapshot_count": 1,
+                "train_positive_rate": float(fitted_y_train.mean()),
+                "validation_positive_rate": float(validation_df["label"].astype(int).mean()) if not validation_df.empty else 0.0,
             }
         )
 
-        secondary_score = float(mean_ap) if mean_ap is not None else float("-inf")
-        if (mean_hit > best_primary) or (
-            np.isclose(mean_hit, best_primary) and secondary_score > best_secondary
-        ):
-            best_primary = float(mean_hit)
-            best_secondary = secondary_score
-            best_params = dict(params)
-
-    if best_params is None:
-        return default_params, {"tuned": False, "reason": "no_successful_temporal_evaluations"}
-
-    best_params["thread_count"] = thread_count
-    return best_params, {
-        "tuned": True,
-        "cv_metric": "slot1_hit@1",
+    mean_hit = _mean_or_none([metric["slot1_hit@1"] for metric in fold_metrics])
+    mean_ap = _mean_or_none([metric["average_precision"] for metric in fold_metrics])
+    return {
+        "params": _params_for_report(params),
+        "score": mean_hit,
         "selection_metric": "slot1_hit@1",
-        "selection_tie_break_metric": "average_precision",
-        "cv_scores_by_params": cv_scores_by_params,
-        "best_params": {
-            "iterations": int(best_params["iterations"]),
-            "learning_rate": float(best_params["learning_rate"]),
-            "depth": int(best_params["depth"]),
-            "l2_leaf_reg": float(best_params["l2_leaf_reg"]),
-            "min_data_in_leaf": int(best_params["min_data_in_leaf"]),
-            "auto_class_weights": best_params["auto_class_weights"],
-        },
-        "best_cv_score": float(best_primary),
-        "best_average_precision": None if best_secondary == float("-inf") else float(best_secondary),
-        "temporal_validation_windows": [
-            {
-                "cutoff_date": snap["cutoff_date"],
-                "eval_end_date": snap["eval_end_date"],
-            }
-            for snap in snapshots
-        ],
+        "slot1_hit@1": mean_hit,
+        "average_precision": mean_ap,
+        "fold_metrics": fold_metrics,
     }
 
 
-def _tune_model_params(
-    x: pd.DataFrame,
-    y: pd.Series,
-    cfg: dict,
+def _select_best_param_evaluation(
+    evaluations: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    best_evaluation: dict[str, Any] | None = None
+    best_primary = float("-inf")
+    best_secondary = float("-inf")
+
+    for evaluation in evaluations:
+        primary = evaluation.get("slot1_hit@1")
+        if primary is None:
+            continue
+        secondary = evaluation.get("average_precision")
+        secondary_score = float(secondary) if secondary is not None else float("-inf")
+        if (float(primary) > best_primary) or (
+            np.isclose(float(primary), best_primary) and secondary_score > best_secondary
+        ):
+            best_primary = float(primary)
+            best_secondary = secondary_score
+            best_evaluation = evaluation
+
+    return best_evaluation
+
+
+def _evaluate_horizon(
     per_user: dict[str, dict],
     catalog_df: pd.DataFrame,
-) -> tuple[dict, dict]:
-    tune_cfg = cfg.get("slot1_catboost", {})
-    cv_folds_cfg = int(tune_cfg.get("cv_folds", 3))
-    thread_count = int(tune_cfg.get("thread_count", 1))
-    param_grid = _build_tuning_grid(tune_cfg)
-    tuning_objective = _normalize_tuning_objective(tune_cfg.get("tuning_objective", "average_precision"))
+    cfg: dict,
+    supervised_cfg: dict[str, Any],
+    horizon_days: int,
+    param_grid: list[dict[str, Any]],
+    default_params: dict[str, Any],
+    tune_enabled: bool,
+) -> dict[str, Any]:
+    snapshots = build_slot1_supervised_snapshots(
+        per_user=per_user,
+        catalog_df=catalog_df,
+        cfg=cfg,
+        final_cutoff=supervised_cfg["final_cutoff_date"],
+        final_eval_end=supervised_cfg["final_eval_end_date"],
+        horizon_days=horizon_days,
+    )
+    folds = build_forward_chaining_slot1_folds(
+        snapshots=snapshots,
+        validation_start_date=supervised_cfg["validation_start_date"],
+    )
 
-    class_counts = y.value_counts()
-    min_class_count = int(class_counts.min()) if not class_counts.empty else 0
-    cv_folds = max(2, min(cv_folds_cfg, min_class_count))
-    if min_class_count < 2:
-        return _default_catboost_params(thread_count), {"tuned": False, "reason": "insufficient_class_count_for_cv"}
-    if tuning_objective == "slot1_hit@1":
-        selected_params, tune_report = _tune_model_params_by_temporal_slot1_hit(
+    evaluation_grid = param_grid if tune_enabled and param_grid else [_params_for_report(default_params)]
+    if not tune_enabled:
+        evaluation_grid = [_params_for_report(default_params)]
+
+    evaluations: list[dict[str, Any]] = []
+    for raw_params in evaluation_grid:
+        params = dict(raw_params)
+        params["thread_count"] = int(default_params["thread_count"])
+        evaluation = _evaluate_param_set_on_temporal_folds(
+            folds=folds,
+            catalog_df=catalog_df,
+            cfg=cfg,
+            params=params,
+        )
+        evaluations.append(evaluation)
+
+    best_evaluation = _select_best_param_evaluation(evaluations)
+    if best_evaluation is None:
+        return {
+            "horizon_days": int(horizon_days),
+            "tuned": bool(tune_enabled),
+            "reason": "no_successful_temporal_evaluations",
+            "selection_metric": supervised_cfg["selection_metric"],
+            "selection_tie_break_metric": supervised_cfg["tie_break_metric"],
+            "snapshot_count": int(len(snapshots)),
+            "snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
+            "validation_fold_count": int(len(folds)),
+            "cv_scores_by_params": evaluations,
+            "selected_params": _params_for_report(default_params),
+            "best_cv_score": None,
+            "best_average_precision": None,
+            "fold_metrics": [],
+            "training_snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
+        }
+
+    return {
+        "horizon_days": int(horizon_days),
+        "tuned": bool(tune_enabled),
+        "selection_metric": supervised_cfg["selection_metric"],
+        "selection_tie_break_metric": supervised_cfg["tie_break_metric"],
+        "snapshot_count": int(len(snapshots)),
+        "snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
+        "validation_fold_count": int(len(folds)),
+        "cv_scores_by_params": evaluations,
+        "selected_params": best_evaluation["params"],
+        "best_cv_score": best_evaluation["slot1_hit@1"],
+        "best_average_precision": best_evaluation["average_precision"],
+        "fold_metrics": best_evaluation["fold_metrics"],
+        "training_snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
+    }
+
+
+def _build_horizon_report(
+    per_user: dict[str, dict],
+    catalog_df: pd.DataFrame,
+    cfg: dict,
+    supervised_cfg: dict[str, Any],
+    model_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    thread_count = int(model_cfg.get("thread_count", 1))
+    default_params = _default_catboost_params(thread_count=thread_count, model_cfg=model_cfg)
+    param_grid = _build_tuning_grid(model_cfg)
+    tune_enabled = bool(model_cfg.get("tune", False))
+
+    horizons: list[dict[str, Any]] = []
+    for horizon_days in supervised_cfg["horizon_grid_days"]:
+        horizon_result = _evaluate_horizon(
             per_user=per_user,
             catalog_df=catalog_df,
             cfg=cfg,
+            supervised_cfg=supervised_cfg,
+            horizon_days=int(horizon_days),
             param_grid=param_grid,
-            thread_count=thread_count,
+            default_params=default_params,
+            tune_enabled=tune_enabled,
         )
-        if bool(tune_report.get("tuned", False)):
-            return selected_params, tune_report
+        horizons.append(horizon_result)
 
-        fallback_params, fallback_report = _tune_model_params_by_average_precision(
-            x=x,
-            y=y,
-            param_grid=param_grid,
-            cv_folds=cv_folds,
-            thread_count=thread_count,
-        )
-        fallback_report["fallback_reason"] = tune_report.get("reason")
-        fallback_report["requested_selection_metric"] = "slot1_hit@1"
-        return fallback_params, fallback_report
-    return _tune_model_params_by_average_precision(
-        x=x,
-        y=y,
-        param_grid=param_grid,
-        cv_folds=cv_folds,
-        thread_count=thread_count,
+    recommended: dict[str, Any] | None = None
+    best_primary = float("-inf")
+    best_secondary = float("-inf")
+    for horizon in horizons:
+        primary = horizon.get("best_cv_score")
+        if primary is None:
+            continue
+        secondary = horizon.get("best_average_precision")
+        secondary_score = float(secondary) if secondary is not None else float("-inf")
+        if (float(primary) > best_primary) or (
+            np.isclose(float(primary), best_primary) and secondary_score > best_secondary
+        ):
+            best_primary = float(primary)
+            best_secondary = secondary_score
+            recommended = horizon
+
+    recommended_horizon_days = (
+        int(recommended["horizon_days"])
+        if recommended is not None
+        else int(supervised_cfg["label_horizon_days"])
     )
+
+    return {
+        "configured_horizon_days": int(supervised_cfg["label_horizon_days"]),
+        "recommended_horizon_days": recommended_horizon_days,
+        "selection_metric": supervised_cfg["selection_metric"],
+        "tie_break_metric": supervised_cfg["tie_break_metric"],
+        "candidate_pool": supervised_cfg["candidate_pool"],
+        "snapshot_cadence": supervised_cfg["snapshot_cadence"],
+        "snapshot_start_date": supervised_cfg["snapshot_start_date"],
+        "validation_start_date": supervised_cfg["validation_start_date"],
+        "final_holdout_start_date": supervised_cfg["final_cutoff_date"],
+        "final_holdout_end_date": supervised_cfg["final_eval_end_date"],
+        "slot1_eval_end_date": supervised_cfg["slot1_eval_end_date"],
+        "label_window_semantics": supervised_cfg["label_window_semantics"],
+        "cv_strategy": "forward_chaining_time_series",
+        "horizons": horizons,
+    }
 
 
 def train_slot1_catboost_model(
@@ -544,7 +460,9 @@ def train_slot1_catboost_model(
     stats: dict,
     catalog_df: pd.DataFrame,
     cfg: dict,
-) -> dict:
+) -> dict[str, Any]:
+    del stats
+
     if not CATBOOST_AVAILABLE:
         return {
             "enabled": False,
@@ -552,67 +470,111 @@ def train_slot1_catboost_model(
             "import_error": str(CATBOOST_IMPORT_ERROR) if CATBOOST_IMPORT_ERROR else "catboost import failed",
         }
 
-    train_df = build_slot1_training_table(
+    split_cfg = cfg.get("split", {})
+    if not isinstance(split_cfg, dict):
+        split_cfg = {}
+    raw_supervised_cfg = cfg.get("slot1_supervised", {})
+    if not isinstance(raw_supervised_cfg, dict):
+        raw_supervised_cfg = {}
+    fallback_horizon_days = int(raw_supervised_cfg.get("label_horizon_days", 28))
+    final_eval_end = str(
+        split_cfg.get(
+            "eval_end_date",
+            (pd.to_datetime(cutoff) + pd.Timedelta(days=fallback_horizon_days)).strftime("%Y-%m-%d"),
+        )
+    )
+    supervised_cfg = resolve_slot1_supervised_cfg(cfg, final_cutoff=cutoff, final_eval_end=final_eval_end)
+
+    model_cfg = cfg.get("slot1_catboost", {})
+    if not isinstance(model_cfg, dict):
+        model_cfg = {}
+    horizon_report = _build_horizon_report(
         per_user=per_user,
-        cutoff=cutoff,
-        stats=stats,
         catalog_df=catalog_df,
         cfg=cfg,
+        supervised_cfg=supervised_cfg,
+        model_cfg=model_cfg,
+    )
+
+    configured_horizon_days = int(supervised_cfg["label_horizon_days"])
+    configured_horizon_report = next(
+        (
+            horizon
+            for horizon in horizon_report["horizons"]
+            if int(horizon["horizon_days"]) == configured_horizon_days
+        ),
+        None,
+    )
+
+    thread_count = int(model_cfg.get("thread_count", 1))
+    default_params = _default_catboost_params(thread_count=thread_count, model_cfg=model_cfg)
+    selected_params = dict(default_params)
+    tune_report: dict[str, Any] = {
+        "tuned": bool(model_cfg.get("tune", False)),
+        "selection_metric": supervised_cfg["selection_metric"],
+        "selection_tie_break_metric": supervised_cfg["tie_break_metric"],
+        "reason": "using_default_params",
+        "cv_scores_by_params": [],
+        "best_cv_score": None,
+        "best_average_precision": None,
+        "fold_metrics": [],
+    }
+    if configured_horizon_report is not None:
+        selected_params.update(configured_horizon_report.get("selected_params", {}))
+        selected_params["thread_count"] = thread_count
+        tune_report = {
+            "tuned": bool(configured_horizon_report.get("tuned", False)),
+            "selection_metric": configured_horizon_report.get("selection_metric", supervised_cfg["selection_metric"]),
+            "selection_tie_break_metric": configured_horizon_report.get(
+                "selection_tie_break_metric",
+                supervised_cfg["tie_break_metric"],
+            ),
+            "reason": configured_horizon_report.get("reason"),
+            "cv_scores_by_params": configured_horizon_report.get("cv_scores_by_params", []),
+            "best_cv_score": configured_horizon_report.get("best_cv_score"),
+            "best_average_precision": configured_horizon_report.get("best_average_precision"),
+            "fold_metrics": configured_horizon_report.get("fold_metrics", []),
+        }
+
+    final_training_snapshots = build_slot1_supervised_snapshots(
+        per_user=per_user,
+        catalog_df=catalog_df,
+        cfg=cfg,
+        final_cutoff=cutoff,
+        final_eval_end=final_eval_end,
+        horizon_days=configured_horizon_days,
+    )
+    train_df = combine_snapshot_training_tables(
+        snapshots=final_training_snapshots,
+        fold_id="final_fit",
+        fold_role="train",
     )
     if train_df.empty:
-        return {"enabled": False, "reason": "no_training_rows"}
+        return {
+            "enabled": False,
+            "reason": "no_training_rows",
+            "configured_horizon_days": configured_horizon_days,
+            "recommended_horizon_days": int(horizon_report["recommended_horizon_days"]),
+            "slot1_horizon_days": configured_horizon_days,
+            "slot1_eval_end_date": supervised_cfg["slot1_eval_end_date"],
+            "horizon_report": horizon_report,
+        }
 
-    y = train_df["label"].astype(int)
-    if y.nunique() < 2:
+    y_train = train_df["label"].astype(int)
+    if y_train.nunique() < 2:
         return {
             "enabled": False,
             "reason": "single_class_labels",
             "training_rows": int(len(train_df)),
-            "positive_rate": float(y.mean()),
+            "positive_rate": float(y_train.mean()),
+            "configured_horizon_days": configured_horizon_days,
+            "recommended_horizon_days": int(horizon_report["recommended_horizon_days"]),
+            "slot1_horizon_days": configured_horizon_days,
+            "slot1_eval_end_date": supervised_cfg["slot1_eval_end_date"],
+            "horizon_report": horizon_report,
         }
 
-    x = prepare_supervised_feature_frame(
-        train_df,
-        feature_columns=CATBOOST_FEATURE_COLUMNS,
-        cat_feature_columns=CATBOOST_CAT_FEATURE_COLUMNS,
-    )
-
-    model_cfg = cfg.get("slot1_catboost", {})
-    tune_enabled = bool(model_cfg.get("tune", False))
-    selected_params = {
-        "iterations": int(model_cfg.get("default_iterations", 300)),
-        "learning_rate": float(model_cfg.get("default_learning_rate", 0.05)),
-        "depth": int(model_cfg.get("default_depth", 5)),
-        "l2_leaf_reg": float(model_cfg.get("default_l2_leaf_reg", 3.0)),
-        "min_data_in_leaf": int(model_cfg.get("default_min_data_in_leaf", 1)),
-        "auto_class_weights": _normalize_auto_class_weights(
-            model_cfg.get("default_auto_class_weights", "Balanced")
-        ),
-        "thread_count": int(model_cfg.get("thread_count", 1)),
-    }
-    tune_report = {"tuned": False}
-    if tune_enabled:
-        selected_params, tune_report = _tune_model_params(
-            x=x,
-            y=y,
-            cfg=cfg,
-            per_user=per_user,
-            catalog_df=catalog_df,
-        )
-
-    model = _build_model(
-        feature_columns=CATBOOST_FEATURE_COLUMNS,
-        cat_feature_columns=CATBOOST_CAT_FEATURE_COLUMNS,
-        iterations=int(selected_params["iterations"]),
-        learning_rate=float(selected_params["learning_rate"]),
-        depth=int(selected_params["depth"]),
-        l2_leaf_reg=float(selected_params["l2_leaf_reg"]),
-        min_data_in_leaf=int(selected_params["min_data_in_leaf"]),
-        auto_class_weights=selected_params["auto_class_weights"],
-        thread_count=int(selected_params["thread_count"]),
-    )
-    model.fit(x, y)
-
+    model, fitted_y_train = _train_model_for_params(train_df, selected_params)
     importances = model.get_feature_importance()
     feature_importance = dict(zip(CATBOOST_FEATURE_COLUMNS, np.asarray(importances).tolist()))
 
@@ -623,8 +585,10 @@ def train_slot1_catboost_model(
         "feature_columns": CATBOOST_FEATURE_COLUMNS,
         "cat_feature_columns": CATBOOST_CAT_FEATURE_COLUMNS,
         "training_rows": int(len(train_df)),
-        "positive_rate": float(y.mean()),
-        "feature_importance": {k: float(v) for k, v in feature_importance.items()},
+        "positive_rate": float(fitted_y_train.mean()),
+        "training_snapshot_count": int(len(final_training_snapshots)),
+        "training_snapshot_dates": [snapshot["cutoff_date"] for snapshot in final_training_snapshots],
+        "feature_importance": {key: float(value) for key, value in feature_importance.items()},
         "iterations": int(selected_params["iterations"]),
         "learning_rate": float(selected_params["learning_rate"]),
         "depth": int(selected_params["depth"]),
@@ -633,5 +597,10 @@ def train_slot1_catboost_model(
         "auto_class_weights": selected_params["auto_class_weights"],
         "thread_count": int(selected_params["thread_count"]),
         "tree_count": int(getattr(model, "tree_count_", int(selected_params["iterations"]))),
+        "slot1_horizon_days": configured_horizon_days,
+        "slot1_eval_end_date": supervised_cfg["slot1_eval_end_date"],
+        "configured_horizon_days": configured_horizon_days,
+        "recommended_horizon_days": int(horizon_report["recommended_horizon_days"]),
+        "horizon_report": horizon_report,
         **tune_report,
     }

@@ -17,7 +17,8 @@ Slot 1 now has three implementations, all active in the codebase:
 
 - `src/slot1.py`: heuristic hierarchical repurchase model.
 - `src/slot1_logistic.py`: supervised logistic baseline built on top of slot-1 heuristic features.
-- `src/slot1_catboost.py`: supervised CatBoost classifier on top of the same candidate/label framing.
+- `src/slot1_catboost.py`: supervised CatBoost classifier on top of the same candidate/label framing, now trained from rolling historical snapshots before the final February 2025 holdout.
+- `src/slot1_supervised.py`: shared snapshot, horizon, and forward-chaining validation helpers for supervised slot-1 paths.
 
 The pipeline chooses via config:
 
@@ -84,21 +85,19 @@ This is intentionally a strong baseline before moving to a heavier tabular model
 
 This model is trained each run when `slot1.model=catboost`:
 
-- training rows reuse the same user-item candidate table and future-buy labels,
+- training rows are built from monthly historical slot-1 snapshots whose label windows end before `2025-02-01`,
 - features include the slot-1 timing/support features plus heuristic `prob` and `due_freq_score`,
 - `category_id` is exposed as a categorical feature,
 - estimator is `CatBoostClassifier`,
-- optional hyperparameter tuning runs via config (`slot1_catboost.tune`) using rolling temporal validation on `slot1_hit@1`, with average precision retained as a logged secondary diagnostic and tie-breaker.
+- optional hyperparameter tuning runs via config (`slot1_catboost.tune`) using forward-chaining temporal validation on `slot1_hit@1`, with average precision retained as a logged secondary diagnostic and tie-breaker,
+- horizon comparison is controlled by `slot1_supervised`, currently limited to `21`- and `28`-day slot-1 label windows,
+- final fit always uses the explicitly configured horizon, while the pipeline logs a recommended horizon separately in `slot1_horizon_report.json`.
 
-Recent run note (UTC `20260404T011958Z`):
+Important caveat:
 
-- best params: `iterations=150`, `learning_rate=0.03`, `depth=4`, `l2_leaf_reg=3.0`, `min_data_in_leaf=1`, `auto_class_weights=null`
-- best temporal `slot1_hit@1`: `0.1333`
-- logged mean AP for the selected params: `0.1053`
-- offline macro metrics improved on the slot-1 target vs the latest logistic run:
-  - CatBoost: `slot1_hit@1=0.6`
-  - Logistic: `slot1_hit@1=0.4`
-- discovery metrics were unchanged in that comparison (`hit@4=0.4`, `recall@4=0.0391`, `ndcg@4=0.0298`, `ild@4=0.9330`)
+- the previously logged CatBoost run IDs in `artifacts/runs/` were produced before this rolling-snapshot redesign,
+- the code now enforces pre-February training/validation snapshots and horizon-specific slot-1 evaluation,
+- a fresh post-redesign benchmark run is still needed if we want updated offline numbers in the docs.
 
 This is now the strongest slot-1 path in the repo before moving on to learning the discovery ranker.
 
@@ -140,7 +139,7 @@ Not chosen as core ranker because reproducibility and deterministic evaluation a
 
 Temporal split (`train < 2025-02-01`, evaluate through `2025-03-01`) was chosen to simulate forward-looking recommendation behavior and avoid leakage.
 
-- **Slot 1 metric:** `slot1_hit@1` (repurchase precision signal).
+- **Slot 1 metric:** `slot1_hit@1` (repurchase precision signal) on the horizon-specific window `[2025-02-01, 2025-02-01 + label_horizon_days)`.
 - **Slots 2-5 metrics:** `hit@4`, `recall@4`, `ndcg@4`, `ild@4`.
 
 This combination captures both relevance and diversity, matching the carousel objective.
@@ -158,11 +157,14 @@ Saved JSON outputs per run:
 - `metrics.json`
 - `retrieval_metrics.json`
 - `slot1_model_report.json`
+- `slot1_horizon_report.json`
 
 The slot-1 model report records:
 
 - requested/active slot-1 model,
-- logistic or CatBoost training diagnostics when enabled (rows, positive rate, coefficients/importances, tuning details).
+- logistic or CatBoost training diagnostics when enabled (rows, positive rate, coefficients/importances, tuning details),
+- configured horizon metadata (`slot1_horizon_days`, `slot1_eval_end_date`, configured vs recommended horizon),
+- rolling horizon comparison details in the dedicated horizon report artifact.
 
 ## 7) Tradeoffs and Defaults
 
@@ -174,7 +176,7 @@ The slot-1 model report records:
 ## 8) Next Iteration Ideas
 
 - learn weights from temporal validation instead of fixed defaults,
-- add richer slot-1 labels with multiple historical cutoffs/snapshots,
+- compare denser slot-1 snapshot cadences beyond monthly if compute budget allows,
 - add category-level seasonality,
 - add calibrated uncertainty for slot-1 propensity,
 - add side-by-side automated model comparison artifact (heuristic vs logistic vs CatBoost deltas),
