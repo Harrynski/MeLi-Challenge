@@ -13,12 +13,14 @@ slot1:
   min_days_since_last_buy: 3
   min_prob_threshold: 0.0
 
-slot1_supervised:
+rolling_windows:
   label_horizon_days: 28
   horizon_grid_days: [21, 28]
   snapshot_start_date: "2024-06-01"
   validation_start_date: "2024-09-01"
   snapshot_cadence: monthly
+
+slot1_validation:
   candidate_pool: repeat_only
   selection_metric: slot1_hit@1
   tie_break_metric: average_precision

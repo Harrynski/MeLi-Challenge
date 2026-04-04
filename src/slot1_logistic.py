@@ -3,108 +3,23 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import ParameterGrid, StratifiedKFold, cross_val_score
+from sklearn.metrics import average_precision_score
+from sklearn.model_selection import ParameterGrid
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from src.slot1 import _dedupe_buy_same_day, score_slot1_candidates
-
-SLOT1_FEATURE_COLUMNS = [
-    "days_since_last_buy",
-    "mu_cycle_days",
-    "overdue_ratio",
-    "timing_fit",
-    "support_strength",
-    "recency_decay",
-    "buy_days",
-]
-SLOT1_TRAINING_TABLE_COLUMNS = [
-    "user_id",
-    "snapshot_date",
-    "label_end_date",
-    "horizon_days",
-    "fold_id",
-    "fold_role",
-    "item_id",
-    "category_id",
-    "last_buy_date",
-    *SLOT1_FEATURE_COLUMNS,
-    "prob",
-    "due_freq_score",
-    "label",
-]
-
-
-def prepare_supervised_feature_frame(
-    df: pd.DataFrame,
-    feature_columns: list[str],
-    cat_feature_columns: list[str] | None = None,
-) -> pd.DataFrame:
-    cat_columns = set(cat_feature_columns or [])
-    x = df[feature_columns].copy()
-
-    for column in feature_columns:
-        if column in cat_columns:
-            x[column] = x[column].fillna("__missing__").astype(str)
-        else:
-            x[column] = (
-                pd.to_numeric(x[column], errors="coerce")
-                .replace([np.inf, -np.inf], np.nan)
-                .fillna(0.0)
-            )
-
-    return x
-
-
-def build_slot1_training_table(
-    per_user: dict[str, dict],
-    cutoff: str,
-    stats: dict,
-    catalog_df: pd.DataFrame,
-    cfg: dict,
-    label_end: str | None = None,
-    horizon_days: int | None = None,
-    fold_id: str | None = None,
-    fold_role: str | None = None,
-) -> pd.DataFrame:
-    ref_date = pd.to_datetime(cutoff)
-    label_end_ts = pd.to_datetime(label_end) if label_end else pd.NaT
-    rows = []
-
-    for user_id, data in per_user.items():
-        user_train = data.get("train", pd.DataFrame())
-        user_eval = data.get("eval", pd.DataFrame())
-        if user_train.empty:
-            continue
-
-        scored = score_slot1_candidates(
-            user_id=user_id,
-            user_train_df=user_train,
-            ref_date=ref_date,
-            stats=stats,
-            catalog_df=catalog_df,
-            cfg=cfg,
-        )
-        if scored.empty:
-            continue
-
-        eval_dedup = _dedupe_buy_same_day(user_eval)
-        future_buys = set(eval_dedup["item_id"].astype(int).tolist()) if not eval_dedup.empty else set()
-
-        labeled = scored.copy()
-        labeled["user_id"] = str(user_id)
-        labeled["snapshot_date"] = ref_date
-        labeled["label_end_date"] = label_end_ts
-        labeled["horizon_days"] = horizon_days
-        labeled["fold_id"] = fold_id
-        labeled["fold_role"] = fold_role
-        labeled["label"] = labeled["item_id"].astype(int).isin(future_buys).astype(int)
-        rows.append(labeled)
-
-    if not rows:
-        return pd.DataFrame(columns=SLOT1_TRAINING_TABLE_COLUMNS)
-
-    return pd.concat(rows, ignore_index=True).reindex(columns=SLOT1_TRAINING_TABLE_COLUMNS)
+from src.eval import eval_slot1
+from src.rolling_windows import build_forward_chaining_folds
+from src.slot1 import score_slot1_candidates, select_slot1
+from src.slot1_temporal import (
+    build_slot1_rolling_snapshots,
+    combine_snapshot_training_tables,
+    resolve_slot1_temporal_cfg,
+)
+from src.slot1_training import (
+    SLOT1_FEATURE_COLUMNS,
+    prepare_supervised_feature_frame,
+)
 
 
 def _normalize_class_weight(value: object) -> str | dict | None:
@@ -204,91 +119,309 @@ def _build_tuning_grid(tune_cfg: dict) -> list[dict]:
     return grid
 
 
-def _tune_model_params(x: pd.DataFrame, y: pd.Series, cfg: dict) -> tuple[dict, dict]:
-    tune_cfg = cfg.get("slot1_logistic", {})
-    cv_folds_cfg = int(tune_cfg.get("cv_folds", 3))
-    param_grid = _build_tuning_grid(tune_cfg)
+def _default_logistic_params(model_cfg: dict) -> dict:
+    return {
+        "c_value": float(model_cfg.get("default_c", 1.0)),
+        "penalty": model_cfg.get("default_penalty", "l2"),
+        "solver": str(model_cfg.get("default_solver", "liblinear")),
+        "class_weight": _normalize_class_weight(model_cfg.get("default_class_weight", "balanced")),
+        "max_iter": int(model_cfg.get("default_max_iter", 1000)),
+        "fit_intercept": bool(model_cfg.get("default_fit_intercept", True)),
+    }
 
-    # Need at least 2 positives/negatives per fold.
-    class_counts = y.value_counts()
-    min_class_count = int(class_counts.min()) if not class_counts.empty else 0
-    cv_folds = max(2, min(cv_folds_cfg, min_class_count))
-    if min_class_count < 2:
-        return {
-            "c_value": 1.0,
-            "penalty": "l2",
-            "solver": "liblinear",
-            "class_weight": "balanced",
-            "max_iter": 1000,
-            "fit_intercept": True,
-        }, {"tuned": False, "reason": "insufficient_class_count_for_cv"}
-    if not param_grid:
-        return {
-            "c_value": 1.0,
-            "penalty": "l2",
-            "solver": "liblinear",
-            "class_weight": "balanced",
-            "max_iter": 1000,
-            "fit_intercept": True,
-        }, {"tuned": False, "reason": "no_valid_param_combinations"}
 
-    cv = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=42)
-    best_params: dict | None = None
-    best_score = float("-inf")
-    cv_scores_by_params: list[dict] = []
+def _params_for_report(params: dict) -> dict:
+    return {
+        "c_value": float(params["c_value"]),
+        "penalty": params["penalty"],
+        "solver": str(params["solver"]),
+        "class_weight": params["class_weight"],
+        "max_iter": int(params["max_iter"]),
+        "fit_intercept": bool(params["fit_intercept"]),
+    }
 
-    for params in param_grid:
-        pipe = _build_pipeline(
-            c_value=float(params["c_value"]),
-            penalty=params["penalty"],
-            solver=str(params["solver"]),
-            class_weight=params["class_weight"],
-            max_iter=int(params["max_iter"]),
-            fit_intercept=bool(params["fit_intercept"]),
+
+def _safe_average_precision(y_true: pd.Series, probs: np.ndarray) -> float | None:
+    if pd.Series(y_true).nunique() < 2:
+        return None
+    return float(average_precision_score(y_true, probs))
+
+
+def _mean_or_none(values: list[float | None]) -> float | None:
+    present = [float(value) for value in values if value is not None]
+    if not present:
+        return None
+    return float(np.mean(present))
+
+
+def _train_model_for_params(train_df: pd.DataFrame, params: dict) -> tuple[Pipeline, pd.Series]:
+    y_train = train_df["label"].astype(int)
+    x_train = prepare_supervised_feature_frame(train_df, SLOT1_FEATURE_COLUMNS)
+    model = _build_pipeline(
+        c_value=float(params["c_value"]),
+        penalty=params["penalty"],
+        solver=str(params["solver"]),
+        class_weight=params["class_weight"],
+        max_iter=int(params["max_iter"]),
+        fit_intercept=bool(params["fit_intercept"]),
+    )
+    model.fit(x_train, y_train)
+    return model, y_train
+
+
+def _evaluate_param_set_on_temporal_folds(
+    folds: list[dict],
+    catalog_df: pd.DataFrame,
+    cfg: dict,
+    params: dict,
+) -> dict:
+    fold_metrics: list[dict] = []
+
+    for fold in folds:
+        train_df = combine_snapshot_training_tables(
+            snapshots=fold["train_snapshots"],
+            fold_id=fold["fold_id"],
+            fold_role="train",
         )
-        scores = cross_val_score(pipe, x, y, cv=cv, scoring="average_precision")
-        mean_score = float(np.mean(scores))
-        cv_scores_by_params.append(
+        validation_df = combine_snapshot_training_tables(
+            snapshots=[fold["validation_snapshot"]],
+            fold_id=fold["fold_id"],
+            fold_role="validation",
+        )
+        y_train = train_df["label"].astype(int) if not train_df.empty else pd.Series(dtype=int)
+        if train_df.empty or y_train.nunique() < 2:
+            fold_metrics.append(
+                {
+                    "fold_id": fold["fold_id"],
+                    "validation_cutoff_date": fold["validation_cutoff_date"],
+                    "label_end_date": fold["label_end_date"],
+                    "slot1_hit@1": None,
+                    "average_precision": None,
+                    "train_rows": int(len(train_df)),
+                    "validation_rows": int(len(validation_df)),
+                    "train_snapshot_count": int(len(fold["train_snapshots"])),
+                    "validation_snapshot_count": 1,
+                    "reason": "insufficient_binary_training_data",
+                }
+            )
+            continue
+
+        model, fitted_y_train = _train_model_for_params(train_df, params)
+        valid_ap: float | None = None
+        if not validation_df.empty:
+            x_valid = prepare_supervised_feature_frame(validation_df, SLOT1_FEATURE_COLUMNS)
+            valid_probs = model.predict_proba(x_valid)[:, 1]
+            valid_ap = _safe_average_precision(validation_df["label"].astype(int), valid_probs)
+
+        model_bundle = {
+            "enabled": True,
+            "model": model,
+            "feature_columns": SLOT1_FEATURE_COLUMNS,
+            "cat_feature_columns": [],
+        }
+        user_hits: list[float] = []
+        validation_snapshot = fold["validation_snapshot"]
+        ref_date = pd.to_datetime(validation_snapshot["cutoff_date"])
+        for user_id, user_data in validation_snapshot["per_user"].items():
+            scored = score_slot1_candidates(
+                user_id=user_id,
+                user_train_df=user_data.get("train", pd.DataFrame()),
+                ref_date=ref_date,
+                stats=validation_snapshot["stats"],
+                catalog_df=catalog_df,
+                cfg=cfg,
+            )
+            rescored = score_slot1_candidates_with_model(scored, model_bundle)
+            pick = select_slot1(rescored, cfg)
+            slot1_metrics = eval_slot1(pick["item_id"], user_data.get("eval", pd.DataFrame()))
+            user_hits.append(float(slot1_metrics["slot1_hit@1"]))
+
+        mean_hit = float(np.mean(user_hits)) if user_hits else 0.0
+        fold_metrics.append(
             {
-                "params": {
-                    "c_value": float(params["c_value"]),
-                    "penalty": params["penalty"],
-                    "solver": str(params["solver"]),
-                    "class_weight": params["class_weight"],
-                    "max_iter": int(params["max_iter"]),
-                    "fit_intercept": bool(params["fit_intercept"]),
-                },
-                "score": mean_score,
+                "fold_id": fold["fold_id"],
+                "validation_cutoff_date": fold["validation_cutoff_date"],
+                "label_end_date": fold["label_end_date"],
+                "slot1_hit@1": mean_hit,
+                "average_precision": valid_ap,
+                "train_rows": int(len(train_df)),
+                "validation_rows": int(len(validation_df)),
+                "train_snapshot_count": int(len(fold["train_snapshots"])),
+                "validation_snapshot_count": 1,
+                "train_positive_rate": float(fitted_y_train.mean()),
+                "validation_positive_rate": float(validation_df["label"].astype(int).mean()) if not validation_df.empty else 0.0,
             }
         )
-        if mean_score > best_score:
-            best_score = mean_score
-            best_params = dict(params)
 
-    if best_params is None:
+    mean_hit = _mean_or_none([metric["slot1_hit@1"] for metric in fold_metrics])
+    mean_ap = _mean_or_none([metric["average_precision"] for metric in fold_metrics])
+    return {
+        "params": _params_for_report(params),
+        "score": mean_hit,
+        "selection_metric": "slot1_hit@1",
+        "slot1_hit@1": mean_hit,
+        "average_precision": mean_ap,
+        "fold_metrics": fold_metrics,
+    }
+
+
+def _select_best_param_evaluation(evaluations: list[dict]) -> dict | None:
+    best_evaluation: dict | None = None
+    best_primary = float("-inf")
+    best_secondary = float("-inf")
+
+    for evaluation in evaluations:
+        primary = evaluation.get("slot1_hit@1")
+        if primary is None:
+            continue
+        secondary = evaluation.get("average_precision")
+        secondary_score = float(secondary) if secondary is not None else float("-inf")
+        if (float(primary) > best_primary) or (
+            np.isclose(float(primary), best_primary) and secondary_score > best_secondary
+        ):
+            best_primary = float(primary)
+            best_secondary = secondary_score
+            best_evaluation = evaluation
+
+    return best_evaluation
+
+
+def _evaluate_horizon(
+    per_user: dict[str, dict],
+    catalog_df: pd.DataFrame,
+    cfg: dict,
+    temporal_cfg: dict,
+    horizon_days: int,
+    param_grid: list[dict],
+    default_params: dict,
+    tune_enabled: bool,
+) -> dict:
+    snapshots = build_slot1_rolling_snapshots(
+        per_user=per_user,
+        catalog_df=catalog_df,
+        cfg=cfg,
+        final_cutoff=temporal_cfg["final_cutoff_date"],
+        final_eval_end=temporal_cfg["final_eval_end_date"],
+        horizon_days=horizon_days,
+    )
+    folds = build_forward_chaining_folds(
+        snapshots=snapshots,
+        validation_start_date=temporal_cfg["validation_start_date"],
+    )
+
+    evaluation_grid = param_grid if tune_enabled and param_grid else [_params_for_report(default_params)]
+    if not tune_enabled:
+        evaluation_grid = [_params_for_report(default_params)]
+
+    evaluations: list[dict] = []
+    for raw_params in evaluation_grid:
+        params = dict(raw_params)
+        evaluation = _evaluate_param_set_on_temporal_folds(
+            folds=folds,
+            catalog_df=catalog_df,
+            cfg=cfg,
+            params=params,
+        )
+        evaluations.append(evaluation)
+
+    best_evaluation = _select_best_param_evaluation(evaluations)
+    if best_evaluation is None:
         return {
-            "c_value": 1.0,
-            "penalty": "l2",
-            "solver": "liblinear",
-            "class_weight": "balanced",
-            "max_iter": 1000,
-            "fit_intercept": True,
-        }, {"tuned": False, "reason": "no_successful_param_evaluations"}
+            "horizon_days": int(horizon_days),
+            "tuned": bool(tune_enabled),
+            "reason": "no_successful_temporal_evaluations",
+            "selection_metric": temporal_cfg["selection_metric"],
+            "selection_tie_break_metric": temporal_cfg["tie_break_metric"],
+            "snapshot_count": int(len(snapshots)),
+            "snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
+            "validation_fold_count": int(len(folds)),
+            "cv_scores_by_params": evaluations,
+            "selected_params": _params_for_report(default_params),
+            "best_cv_score": None,
+            "best_average_precision": None,
+            "fold_metrics": [],
+            "training_snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
+        }
 
-    return best_params, {
-        "tuned": True,
-        "cv_folds": cv_folds,
-        "cv_metric": "average_precision",
-        "cv_scores_by_params": cv_scores_by_params,
-        "best_params": {
-            "c_value": float(best_params["c_value"]),
-            "penalty": best_params["penalty"],
-            "solver": str(best_params["solver"]),
-            "class_weight": best_params["class_weight"],
-            "max_iter": int(best_params["max_iter"]),
-            "fit_intercept": bool(best_params["fit_intercept"]),
-        },
-        "best_cv_score": float(best_score),
+    return {
+        "horizon_days": int(horizon_days),
+        "tuned": bool(tune_enabled),
+        "selection_metric": temporal_cfg["selection_metric"],
+        "selection_tie_break_metric": temporal_cfg["tie_break_metric"],
+        "snapshot_count": int(len(snapshots)),
+        "snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
+        "validation_fold_count": int(len(folds)),
+        "cv_scores_by_params": evaluations,
+        "selected_params": best_evaluation["params"],
+        "best_cv_score": best_evaluation["slot1_hit@1"],
+        "best_average_precision": best_evaluation["average_precision"],
+        "fold_metrics": best_evaluation["fold_metrics"],
+        "training_snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
+    }
+
+
+def _build_horizon_report(
+    per_user: dict[str, dict],
+    catalog_df: pd.DataFrame,
+    cfg: dict,
+    temporal_cfg: dict,
+    model_cfg: dict,
+) -> dict:
+    default_params = _default_logistic_params(model_cfg)
+    param_grid = _build_tuning_grid(model_cfg)
+    tune_enabled = bool(model_cfg.get("tune", False))
+
+    horizons: list[dict] = []
+    for horizon_days in temporal_cfg["horizon_grid_days"]:
+        horizon_result = _evaluate_horizon(
+            per_user=per_user,
+            catalog_df=catalog_df,
+            cfg=cfg,
+            temporal_cfg=temporal_cfg,
+            horizon_days=int(horizon_days),
+            param_grid=param_grid,
+            default_params=default_params,
+            tune_enabled=tune_enabled,
+        )
+        horizons.append(horizon_result)
+
+    recommended: dict | None = None
+    best_primary = float("-inf")
+    best_secondary = float("-inf")
+    for horizon in horizons:
+        primary = horizon.get("best_cv_score")
+        if primary is None:
+            continue
+        secondary = horizon.get("best_average_precision")
+        secondary_score = float(secondary) if secondary is not None else float("-inf")
+        if (float(primary) > best_primary) or (
+            np.isclose(float(primary), best_primary) and secondary_score > best_secondary
+        ):
+            best_primary = float(primary)
+            best_secondary = secondary_score
+            recommended = horizon
+
+    recommended_horizon_days = (
+        int(recommended["horizon_days"])
+        if recommended is not None
+        else int(temporal_cfg["label_horizon_days"])
+    )
+
+    return {
+        "configured_horizon_days": int(temporal_cfg["label_horizon_days"]),
+        "recommended_horizon_days": recommended_horizon_days,
+        "selection_metric": temporal_cfg["selection_metric"],
+        "tie_break_metric": temporal_cfg["tie_break_metric"],
+        "candidate_pool": temporal_cfg["candidate_pool"],
+        "snapshot_cadence": temporal_cfg["snapshot_cadence"],
+        "snapshot_start_date": temporal_cfg["snapshot_start_date"],
+        "validation_start_date": temporal_cfg["validation_start_date"],
+        "final_holdout_start_date": temporal_cfg["final_cutoff_date"],
+        "final_holdout_end_date": temporal_cfg["final_eval_end_date"],
+        "slot1_eval_end_date": temporal_cfg["slot1_eval_end_date"],
+        "label_window_semantics": temporal_cfg["label_window_semantics"],
+        "cv_strategy": "forward_chaining_time_series",
+        "horizons": horizons,
     }
 
 
@@ -299,49 +432,112 @@ def train_slot1_logistic_model(
     catalog_df: pd.DataFrame,
     cfg: dict,
 ) -> dict:
-    train_df = build_slot1_training_table(
+    del stats
+
+    split_cfg = cfg.get("split", {})
+    if not isinstance(split_cfg, dict):
+        split_cfg = {}
+    raw_rolling_cfg = cfg.get("rolling_windows", {})
+    if not isinstance(raw_rolling_cfg, dict) or not raw_rolling_cfg:
+        legacy_cfg = cfg.get("slot1_supervised", {})
+        raw_rolling_cfg = legacy_cfg if isinstance(legacy_cfg, dict) else {}
+    fallback_horizon_days = int(raw_rolling_cfg.get("label_horizon_days", 28))
+    final_eval_end = str(
+        split_cfg.get(
+            "eval_end_date",
+            (pd.to_datetime(cutoff) + pd.Timedelta(days=fallback_horizon_days)).strftime("%Y-%m-%d"),
+        )
+    )
+    temporal_cfg = resolve_slot1_temporal_cfg(cfg, final_cutoff=cutoff, final_eval_end=final_eval_end)
+
+    model_cfg = cfg.get("slot1_logistic", {})
+    if not isinstance(model_cfg, dict):
+        model_cfg = {}
+    horizon_report = _build_horizon_report(
         per_user=per_user,
-        cutoff=cutoff,
-        stats=stats,
         catalog_df=catalog_df,
         cfg=cfg,
+        temporal_cfg=temporal_cfg,
+        model_cfg=model_cfg,
+    )
+
+    configured_horizon_days = int(temporal_cfg["label_horizon_days"])
+    configured_horizon_report = next(
+        (
+            horizon
+            for horizon in horizon_report["horizons"]
+            if int(horizon["horizon_days"]) == configured_horizon_days
+        ),
+        None,
+    )
+
+    default_params = _default_logistic_params(model_cfg)
+    selected_params = dict(default_params)
+    tune_report: dict = {
+        "tuned": bool(model_cfg.get("tune", False)),
+        "selection_metric": temporal_cfg["selection_metric"],
+        "selection_tie_break_metric": temporal_cfg["tie_break_metric"],
+        "reason": "using_default_params",
+        "cv_scores_by_params": [],
+        "best_cv_score": None,
+        "best_average_precision": None,
+        "fold_metrics": [],
+    }
+    if configured_horizon_report is not None:
+        selected_params.update(configured_horizon_report.get("selected_params", {}))
+        tune_report = {
+            "tuned": bool(configured_horizon_report.get("tuned", False)),
+            "selection_metric": configured_horizon_report.get("selection_metric", temporal_cfg["selection_metric"]),
+            "selection_tie_break_metric": configured_horizon_report.get(
+                "selection_tie_break_metric",
+                temporal_cfg["tie_break_metric"],
+            ),
+            "reason": configured_horizon_report.get("reason"),
+            "cv_scores_by_params": configured_horizon_report.get("cv_scores_by_params", []),
+            "best_cv_score": configured_horizon_report.get("best_cv_score"),
+            "best_average_precision": configured_horizon_report.get("best_average_precision"),
+            "fold_metrics": configured_horizon_report.get("fold_metrics", []),
+        }
+
+    final_training_snapshots = build_slot1_rolling_snapshots(
+        per_user=per_user,
+        catalog_df=catalog_df,
+        cfg=cfg,
+        final_cutoff=cutoff,
+        final_eval_end=final_eval_end,
+        horizon_days=configured_horizon_days,
+    )
+    train_df = combine_snapshot_training_tables(
+        snapshots=final_training_snapshots,
+        fold_id="final_fit",
+        fold_role="train",
     )
     if train_df.empty:
-        return {"enabled": False, "reason": "no_training_rows"}
+        return {
+            "enabled": False,
+            "reason": "no_training_rows",
+            "configured_horizon_days": configured_horizon_days,
+            "recommended_horizon_days": int(horizon_report["recommended_horizon_days"]),
+            "slot1_horizon_days": configured_horizon_days,
+            "slot1_eval_end_date": temporal_cfg["slot1_eval_end_date"],
+            "horizon_report": horizon_report,
+        }
 
-    y = train_df["label"].astype(int)
-    if y.nunique() < 2:
+    y_train = train_df["label"].astype(int)
+    if y_train.nunique() < 2:
         return {
             "enabled": False,
             "reason": "single_class_labels",
             "training_rows": int(len(train_df)),
-            "positive_rate": float(y.mean()),
+            "positive_rate": float(y_train.mean()),
+            "configured_horizon_days": configured_horizon_days,
+            "recommended_horizon_days": int(horizon_report["recommended_horizon_days"]),
+            "slot1_horizon_days": configured_horizon_days,
+            "slot1_eval_end_date": temporal_cfg["slot1_eval_end_date"],
+            "horizon_report": horizon_report,
         }
 
-    x = prepare_supervised_feature_frame(train_df, SLOT1_FEATURE_COLUMNS)
-    tune_cfg = cfg.get("slot1_logistic", {})
-    tune_enabled = bool(tune_cfg.get("tune", False))
-    selected_params = {
-        "c_value": float(tune_cfg.get("default_c", 1.0)),
-        "penalty": tune_cfg.get("default_penalty", "l2"),
-        "solver": str(tune_cfg.get("default_solver", "liblinear")),
-        "class_weight": _normalize_class_weight(tune_cfg.get("default_class_weight", "balanced")),
-        "max_iter": int(tune_cfg.get("default_max_iter", 1000)),
-        "fit_intercept": bool(tune_cfg.get("default_fit_intercept", True)),
-    }
-    tune_report = {"tuned": False}
-    if tune_enabled:
-        selected_params, tune_report = _tune_model_params(x, y, cfg)
-
-    model = _build_pipeline(
-        c_value=float(selected_params["c_value"]),
-        penalty=selected_params["penalty"],
-        solver=str(selected_params["solver"]),
-        class_weight=selected_params["class_weight"],
-        max_iter=int(selected_params["max_iter"]),
-        fit_intercept=bool(selected_params["fit_intercept"]),
-    )
-    model.fit(x, y)
+    model, fitted_y_train = _train_model_for_params(train_df, selected_params)
 
     clf = model.named_steps["clf"]
     coef = dict(zip(SLOT1_FEATURE_COLUMNS, clf.coef_[0].tolist()))
@@ -357,7 +553,9 @@ def train_slot1_logistic_model(
         "model": model,
         "feature_columns": SLOT1_FEATURE_COLUMNS,
         "training_rows": int(len(train_df)),
-        "positive_rate": float(y.mean()),
+        "positive_rate": float(fitted_y_train.mean()),
+        "training_snapshot_count": int(len(final_training_snapshots)),
+        "training_snapshot_dates": [snapshot["cutoff_date"] for snapshot in final_training_snapshots],
         "coef_by_feature": {k: float(v) for k, v in coef.items()},
         "intercept": intercept_value,
         "c_value": float(selected_params["c_value"]),
@@ -366,6 +564,11 @@ def train_slot1_logistic_model(
         "class_weight": selected_params["class_weight"],
         "max_iter": int(selected_params["max_iter"]),
         "fit_intercept": bool(selected_params["fit_intercept"]),
+        "slot1_horizon_days": configured_horizon_days,
+        "slot1_eval_end_date": temporal_cfg["slot1_eval_end_date"],
+        "configured_horizon_days": configured_horizon_days,
+        "recommended_horizon_days": int(horizon_report["recommended_horizon_days"]),
+        "horizon_report": horizon_report,
         **tune_report,
     }
 

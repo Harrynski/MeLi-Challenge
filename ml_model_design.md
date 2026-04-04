@@ -4,6 +4,31 @@ This document is the design brief for the `experiment/ml-models` branch. It is w
 
 The current heuristic pipeline is not a failed prototype. It is a working baseline that taught us where the real bottlenecks are. The ML work should build on those lessons rather than replace them blindly.
 
+## 0. Current implementation handoff status
+
+This document started as a forward-looking design brief. Parts of it are now historical. Before making further changes, a future agent should align with the current repo state:
+
+- `src/rolling_windows.py` is now the generic source of truth for rolling cutoffs, label-horizon validation, snapshot creation, and forward-chaining folds.
+- `src/slot1_temporal.py` layers slot-1-specific snapshot labeling and training-table assembly on top of that shared rolling-window machinery.
+- `src/slot1_training.py` owns the shared slot-1 supervised feature-frame and labeled training-table builders reused by both supervised slot-1 models.
+- `src/slot1_logistic.py` and `src/slot1_catboost.py` now both train from the same rolling historical snapshots and forward-chaining validation path. Logistic no longer uses a one-shot final-split-only training path.
+- `src/slot1_supervised.py` is now a backward-compatible shim for older imports only; new work should target `src/rolling_windows.py` and `src/slot1_temporal.py`.
+- Config has been renamed to separate generic from slot-specific concerns:
+  - `rolling_windows` for generic temporal settings,
+  - `slot1_validation` for slot-1-specific selection/tie-break settings,
+  - legacy `slot1_supervised` is still accepted as a fallback alias for backward compatibility.
+- The final offline holdout is still the February 2025 window (`train < 2025-02-01`, `eval in [2025-02-01, 2025-03-01)`), and supervised training snapshots must have label windows that end before `2025-02-01`.
+- The best handoff files today are `README.md`, `agent.md`, `src/rolling_windows.py`, `src/slot1_temporal.py`, `src/slot1_training.py`, `src/slot1_logistic.py`, `src/slot1_catboost.py`, `tests/test_slot1.py`, and `tests/test_pipeline_integration.py`.
+
+Current follow-up opportunities, if a future agent is continuing from here:
+
+- reuse `src/rolling_windows.py` for future ranks 2-5 supervised work instead of building a second temporal split path,
+- decide when to remove the legacy `slot1_supervised` shim and config alias after downstream docs/callers no longer depend on them,
+- test broader slot-1 candidate pools beyond repeat-only without breaking the precision-oriented evaluation mindset,
+- extend the same disciplined temporal protocol to discovery rerankers only after candidate recall and feature tables are stable.
+
+If this design brief conflicts with the current code, the current code plus `README.md` and `agent.md` should be treated as the latest truth.
+
 ## 1. Purpose of this document
 
 This document exists to guide a careful transition from the current deterministic recommender to an ML-assisted recommender. The planned path is:
@@ -710,17 +735,18 @@ Candidate source tags are important for later analysis. Example:
 
 ### 8.3 Temporal snapshot strategy
 
-At minimum, use the existing cutoff as one snapshot.
+This is now implemented for supervised slot-1 training and should remain the default pattern for future models.
 
-Better plan for training robustness:
+Current behavior:
 
-- create multiple historical cutoffs from the train period,
-- for each cutoff, construct features using only prior events,
-- label on the next window after that cutoff.
+- generate multiple monthly historical cutoffs from the train period,
+- construct each snapshot using only events before that cutoff,
+- label on the next horizon-specific forward window,
+- train/tune with forward-chaining folds so later snapshots are never used to train earlier ones.
 
-This expands training examples while respecting causality.
+The shared implementation lives in `src/rolling_windows.py`, with slot-1-specific assembly in `src/slot1_temporal.py`.
 
-This is likely necessary if CatBoost is to generalize at all.
+Any future supervised model for ranks 2-5 should reuse that same rolling-window layer rather than introducing another ad hoc split builder.
 
 ## 9. Leakage prevention checklist
 
@@ -755,38 +781,41 @@ The implementation agent should avoid turning the repo into a second, disconnect
 
 ### 10.1 Preferred module additions
 
-Suggested new files:
+Several of the originally proposed modules now exist under more specific names:
 
 - `src/embeddings.py`
-- `src/ml_features.py`
-- `src/ml_datasets.py`
-- `src/ml_slot1.py`
-- `src/ml_discovery.py`
+- `src/rolling_windows.py`
+- `src/slot1_temporal.py`
+- `src/slot1_training.py`
+- `src/slot1_logistic.py`
+- `src/slot1_catboost.py`
+- `src/slot1_supervised.py` as a compatibility shim only
 
-Possible optional files:
+If discovery ranking becomes supervised later, prefer mirroring this structure:
 
-- `src/ml_infer.py`
-- `src/ml_train.py`
+- generic rolling-window utilities stay in `src/rolling_windows.py`,
+- discovery-specific temporal/table builders should live in a discovery-scoped module,
+- model-specific trainers should stay thin and consume the shared temporal/table layer.
 
 ### 10.2 Config design
 
-Extend `configs/default.yaml` or create a new ML experiment config.
-
-Suggested config areas:
+The current config layout already separates generic temporal settings from slot-1-specific choices:
 
 - `embeddings:`
-- `ml:`
-- `ml.slot1:`
-- `ml.discovery:`
+- `rolling_windows:`
+- `slot1_validation:`
+- `slot1_logistic:`
+- `slot1_catboost:`
 
-Possible switches:
+This separation should be preserved as more supervised models are added.
 
-- use embeddings or not,
-- use heuristic slot1 vs logistic slot1 vs catboost slot1,
-- candidate pool mode for slot1,
-- discovery scorer mode,
-- semantic retrieval top-K,
-- training snapshot settings.
+Rule of thumb:
+
+- put cadence, cutoff, horizon, and fold-boundary settings in `rolling_windows`,
+- put task-specific metrics, candidate-pool rules, and tie-break logic in a task-scoped block such as `slot1_validation`,
+- keep model-specific estimator/tuning settings in model-scoped blocks.
+
+Legacy `slot1_supervised` config is still supported as an alias, but new work should target `rolling_windows` and task-scoped validation blocks directly.
 
 ### 10.3 Pipeline integration strategy
 
@@ -824,6 +853,8 @@ The future implementation agent should not attempt everything at once.
 3. Compare against heuristic slot 1 under the same evaluation split.
 4. Report feature coefficients and error cases.
 
+Status note: this stage is now implemented, and logistic uses the same rolling-window / forward-chaining protocol as CatBoost.
+
 ### Stage C: stronger slot-1 model
 
 1. Train CatBoost on the same dataset.
@@ -835,6 +866,8 @@ The future implementation agent should not attempt everything at once.
    - without embeddings,
    - without catalog quality priors,
    - repeat-only candidates vs expanded candidates.
+
+Status note: CatBoost now shares the same temporal snapshot path as logistic, so future comparisons should focus on feature quality, candidate-pool scope, and horizon choice rather than differing train/validation protocols.
 
 ### Stage D: discovery retrieval upgrade
 
@@ -910,6 +943,8 @@ Add integration tests that verify:
 - model artifacts are created when requested,
 - inference works from saved artifacts.
 
+Current repo coverage already includes slot-1 temporal/integration checks in `tests/test_slot1.py` and `tests/test_pipeline_integration.py`. Future work should extend those tests instead of creating a separate validation path for each new model.
+
 ### 13.3 Analysis scripts or notebooks
 
 Even if not checked in as notebooks, the branch should include a reproducible analysis path for:
@@ -980,6 +1015,13 @@ If there is limited time, follow this order exactly:
 5. Keep the heuristic discovery system alive while upgrading retrieval.
 6. Do not replace MMR until the learned reranker has clearly better relevance.
 7. Treat the current heuristic feature set as the first feature library, not as something to discard.
+
+If the next task is to add another supervised model, keep the same architecture boundary:
+
+1. reuse `src/rolling_windows.py` for generic windows/folds,
+2. add task-specific temporal/table assembly in a task-scoped helper module,
+3. keep the model trainer focused on estimator-specific fitting/tuning only,
+4. avoid introducing another parallel temporal-validation implementation.
 
 ## 16. Concrete implementation notes by existing file
 

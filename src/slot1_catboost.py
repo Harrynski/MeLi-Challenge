@@ -8,14 +8,11 @@ from sklearn.metrics import average_precision_score
 from sklearn.model_selection import ParameterGrid
 
 from src.eval import eval_slot1
+from src.rolling_windows import build_forward_chaining_folds
 from src.slot1 import score_slot1_candidates, select_slot1
-from src.slot1_logistic import prepare_supervised_feature_frame, score_slot1_candidates_with_model
-from src.slot1_supervised import (
-    build_forward_chaining_slot1_folds,
-    build_slot1_supervised_snapshots,
-    combine_snapshot_training_tables,
-    resolve_slot1_supervised_cfg,
-)
+from src.slot1_logistic import score_slot1_candidates_with_model
+from src.slot1_temporal import build_slot1_rolling_snapshots, combine_snapshot_training_tables, resolve_slot1_temporal_cfg
+from src.slot1_training import prepare_supervised_feature_frame
 
 try:
     from catboost import CatBoostClassifier
@@ -317,23 +314,23 @@ def _evaluate_horizon(
     per_user: dict[str, dict],
     catalog_df: pd.DataFrame,
     cfg: dict,
-    supervised_cfg: dict[str, Any],
+    temporal_cfg: dict[str, Any],
     horizon_days: int,
     param_grid: list[dict[str, Any]],
     default_params: dict[str, Any],
     tune_enabled: bool,
 ) -> dict[str, Any]:
-    snapshots = build_slot1_supervised_snapshots(
+    snapshots = build_slot1_rolling_snapshots(
         per_user=per_user,
         catalog_df=catalog_df,
         cfg=cfg,
-        final_cutoff=supervised_cfg["final_cutoff_date"],
-        final_eval_end=supervised_cfg["final_eval_end_date"],
+        final_cutoff=temporal_cfg["final_cutoff_date"],
+        final_eval_end=temporal_cfg["final_eval_end_date"],
         horizon_days=horizon_days,
     )
-    folds = build_forward_chaining_slot1_folds(
+    folds = build_forward_chaining_folds(
         snapshots=snapshots,
-        validation_start_date=supervised_cfg["validation_start_date"],
+        validation_start_date=temporal_cfg["validation_start_date"],
     )
 
     evaluation_grid = param_grid if tune_enabled and param_grid else [_params_for_report(default_params)]
@@ -358,8 +355,8 @@ def _evaluate_horizon(
             "horizon_days": int(horizon_days),
             "tuned": bool(tune_enabled),
             "reason": "no_successful_temporal_evaluations",
-            "selection_metric": supervised_cfg["selection_metric"],
-            "selection_tie_break_metric": supervised_cfg["tie_break_metric"],
+            "selection_metric": temporal_cfg["selection_metric"],
+            "selection_tie_break_metric": temporal_cfg["tie_break_metric"],
             "snapshot_count": int(len(snapshots)),
             "snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
             "validation_fold_count": int(len(folds)),
@@ -374,8 +371,8 @@ def _evaluate_horizon(
     return {
         "horizon_days": int(horizon_days),
         "tuned": bool(tune_enabled),
-        "selection_metric": supervised_cfg["selection_metric"],
-        "selection_tie_break_metric": supervised_cfg["tie_break_metric"],
+        "selection_metric": temporal_cfg["selection_metric"],
+        "selection_tie_break_metric": temporal_cfg["tie_break_metric"],
         "snapshot_count": int(len(snapshots)),
         "snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
         "validation_fold_count": int(len(folds)),
@@ -392,7 +389,7 @@ def _build_horizon_report(
     per_user: dict[str, dict],
     catalog_df: pd.DataFrame,
     cfg: dict,
-    supervised_cfg: dict[str, Any],
+    temporal_cfg: dict[str, Any],
     model_cfg: dict[str, Any],
 ) -> dict[str, Any]:
     thread_count = int(model_cfg.get("thread_count", 1))
@@ -401,12 +398,12 @@ def _build_horizon_report(
     tune_enabled = bool(model_cfg.get("tune", False))
 
     horizons: list[dict[str, Any]] = []
-    for horizon_days in supervised_cfg["horizon_grid_days"]:
+    for horizon_days in temporal_cfg["horizon_grid_days"]:
         horizon_result = _evaluate_horizon(
             per_user=per_user,
             catalog_df=catalog_df,
             cfg=cfg,
-            supervised_cfg=supervised_cfg,
+            temporal_cfg=temporal_cfg,
             horizon_days=int(horizon_days),
             param_grid=param_grid,
             default_params=default_params,
@@ -433,22 +430,22 @@ def _build_horizon_report(
     recommended_horizon_days = (
         int(recommended["horizon_days"])
         if recommended is not None
-        else int(supervised_cfg["label_horizon_days"])
+        else int(temporal_cfg["label_horizon_days"])
     )
 
     return {
-        "configured_horizon_days": int(supervised_cfg["label_horizon_days"]),
+        "configured_horizon_days": int(temporal_cfg["label_horizon_days"]),
         "recommended_horizon_days": recommended_horizon_days,
-        "selection_metric": supervised_cfg["selection_metric"],
-        "tie_break_metric": supervised_cfg["tie_break_metric"],
-        "candidate_pool": supervised_cfg["candidate_pool"],
-        "snapshot_cadence": supervised_cfg["snapshot_cadence"],
-        "snapshot_start_date": supervised_cfg["snapshot_start_date"],
-        "validation_start_date": supervised_cfg["validation_start_date"],
-        "final_holdout_start_date": supervised_cfg["final_cutoff_date"],
-        "final_holdout_end_date": supervised_cfg["final_eval_end_date"],
-        "slot1_eval_end_date": supervised_cfg["slot1_eval_end_date"],
-        "label_window_semantics": supervised_cfg["label_window_semantics"],
+        "selection_metric": temporal_cfg["selection_metric"],
+        "tie_break_metric": temporal_cfg["tie_break_metric"],
+        "candidate_pool": temporal_cfg["candidate_pool"],
+        "snapshot_cadence": temporal_cfg["snapshot_cadence"],
+        "snapshot_start_date": temporal_cfg["snapshot_start_date"],
+        "validation_start_date": temporal_cfg["validation_start_date"],
+        "final_holdout_start_date": temporal_cfg["final_cutoff_date"],
+        "final_holdout_end_date": temporal_cfg["final_eval_end_date"],
+        "slot1_eval_end_date": temporal_cfg["slot1_eval_end_date"],
+        "label_window_semantics": temporal_cfg["label_window_semantics"],
         "cv_strategy": "forward_chaining_time_series",
         "horizons": horizons,
     }
@@ -473,17 +470,18 @@ def train_slot1_catboost_model(
     split_cfg = cfg.get("split", {})
     if not isinstance(split_cfg, dict):
         split_cfg = {}
-    raw_supervised_cfg = cfg.get("slot1_supervised", {})
-    if not isinstance(raw_supervised_cfg, dict):
-        raw_supervised_cfg = {}
-    fallback_horizon_days = int(raw_supervised_cfg.get("label_horizon_days", 28))
+    raw_rolling_cfg = cfg.get("rolling_windows", {})
+    if not isinstance(raw_rolling_cfg, dict) or not raw_rolling_cfg:
+        legacy_cfg = cfg.get("slot1_supervised", {})
+        raw_rolling_cfg = legacy_cfg if isinstance(legacy_cfg, dict) else {}
+    fallback_horizon_days = int(raw_rolling_cfg.get("label_horizon_days", 28))
     final_eval_end = str(
         split_cfg.get(
             "eval_end_date",
             (pd.to_datetime(cutoff) + pd.Timedelta(days=fallback_horizon_days)).strftime("%Y-%m-%d"),
         )
     )
-    supervised_cfg = resolve_slot1_supervised_cfg(cfg, final_cutoff=cutoff, final_eval_end=final_eval_end)
+    temporal_cfg = resolve_slot1_temporal_cfg(cfg, final_cutoff=cutoff, final_eval_end=final_eval_end)
 
     model_cfg = cfg.get("slot1_catboost", {})
     if not isinstance(model_cfg, dict):
@@ -492,11 +490,11 @@ def train_slot1_catboost_model(
         per_user=per_user,
         catalog_df=catalog_df,
         cfg=cfg,
-        supervised_cfg=supervised_cfg,
+        temporal_cfg=temporal_cfg,
         model_cfg=model_cfg,
     )
 
-    configured_horizon_days = int(supervised_cfg["label_horizon_days"])
+    configured_horizon_days = int(temporal_cfg["label_horizon_days"])
     configured_horizon_report = next(
         (
             horizon
@@ -511,8 +509,8 @@ def train_slot1_catboost_model(
     selected_params = dict(default_params)
     tune_report: dict[str, Any] = {
         "tuned": bool(model_cfg.get("tune", False)),
-        "selection_metric": supervised_cfg["selection_metric"],
-        "selection_tie_break_metric": supervised_cfg["tie_break_metric"],
+        "selection_metric": temporal_cfg["selection_metric"],
+        "selection_tie_break_metric": temporal_cfg["tie_break_metric"],
         "reason": "using_default_params",
         "cv_scores_by_params": [],
         "best_cv_score": None,
@@ -523,12 +521,12 @@ def train_slot1_catboost_model(
         selected_params.update(configured_horizon_report.get("selected_params", {}))
         selected_params["thread_count"] = thread_count
         tune_report = {
-            "tuned": bool(configured_horizon_report.get("tuned", False)),
-            "selection_metric": configured_horizon_report.get("selection_metric", supervised_cfg["selection_metric"]),
-            "selection_tie_break_metric": configured_horizon_report.get(
-                "selection_tie_break_metric",
-                supervised_cfg["tie_break_metric"],
-            ),
+                "tuned": bool(configured_horizon_report.get("tuned", False)),
+                "selection_metric": configured_horizon_report.get("selection_metric", temporal_cfg["selection_metric"]),
+                "selection_tie_break_metric": configured_horizon_report.get(
+                    "selection_tie_break_metric",
+                    temporal_cfg["tie_break_metric"],
+                ),
             "reason": configured_horizon_report.get("reason"),
             "cv_scores_by_params": configured_horizon_report.get("cv_scores_by_params", []),
             "best_cv_score": configured_horizon_report.get("best_cv_score"),
@@ -536,7 +534,7 @@ def train_slot1_catboost_model(
             "fold_metrics": configured_horizon_report.get("fold_metrics", []),
         }
 
-    final_training_snapshots = build_slot1_supervised_snapshots(
+    final_training_snapshots = build_slot1_rolling_snapshots(
         per_user=per_user,
         catalog_df=catalog_df,
         cfg=cfg,
@@ -556,7 +554,7 @@ def train_slot1_catboost_model(
             "configured_horizon_days": configured_horizon_days,
             "recommended_horizon_days": int(horizon_report["recommended_horizon_days"]),
             "slot1_horizon_days": configured_horizon_days,
-            "slot1_eval_end_date": supervised_cfg["slot1_eval_end_date"],
+            "slot1_eval_end_date": temporal_cfg["slot1_eval_end_date"],
             "horizon_report": horizon_report,
         }
 
@@ -570,7 +568,7 @@ def train_slot1_catboost_model(
             "configured_horizon_days": configured_horizon_days,
             "recommended_horizon_days": int(horizon_report["recommended_horizon_days"]),
             "slot1_horizon_days": configured_horizon_days,
-            "slot1_eval_end_date": supervised_cfg["slot1_eval_end_date"],
+            "slot1_eval_end_date": temporal_cfg["slot1_eval_end_date"],
             "horizon_report": horizon_report,
         }
 
@@ -598,7 +596,7 @@ def train_slot1_catboost_model(
         "thread_count": int(selected_params["thread_count"]),
         "tree_count": int(getattr(model, "tree_count_", int(selected_params["iterations"]))),
         "slot1_horizon_days": configured_horizon_days,
-        "slot1_eval_end_date": supervised_cfg["slot1_eval_end_date"],
+        "slot1_eval_end_date": temporal_cfg["slot1_eval_end_date"],
         "configured_horizon_days": configured_horizon_days,
         "recommended_horizon_days": int(horizon_report["recommended_horizon_days"]),
         "horizon_report": horizon_report,

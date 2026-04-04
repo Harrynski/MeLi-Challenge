@@ -16,9 +16,12 @@ Given this asymmetry, we use **two different ranking logics** instead of one mon
 Slot 1 now has three implementations, all active in the codebase:
 
 - `src/slot1.py`: heuristic hierarchical repurchase model.
-- `src/slot1_logistic.py`: supervised logistic baseline built on top of slot-1 heuristic features.
-- `src/slot1_catboost.py`: supervised CatBoost classifier on top of the same candidate/label framing, now trained from rolling historical snapshots before the final February 2025 holdout.
-- `src/slot1_supervised.py`: shared snapshot, horizon, and forward-chaining validation helpers for supervised slot-1 paths.
+- `src/slot1_logistic.py`: supervised logistic baseline built on top of slot-1 heuristic features, now using the same rolling-snapshot temporal protocol as CatBoost.
+- `src/slot1_catboost.py`: supervised CatBoost classifier on top of the same candidate/label framing, trained from rolling historical snapshots before the final February 2025 holdout.
+- `src/rolling_windows.py`: shared rolling-window and forward-chaining helpers intended to be reusable beyond slot 1.
+- `src/slot1_temporal.py`: slot-1-specific snapshot labeling and temporal training helpers layered on top of the generic rolling-window machinery.
+- `src/slot1_training.py`: shared slot-1 feature-frame and labeled training-table builders reused by the supervised models.
+- `src/slot1_supervised.py`: backward-compatible shim kept for older slot-1 temporal imports.
 
 The pipeline chooses via config:
 
@@ -54,10 +57,11 @@ Practical protections:
 
 This model is trained each run when `slot1.model=logistic`:
 
-- training rows are user-item candidates from train history,
-- labels are whether each candidate appears in future buys in eval window,
+- training rows are user-item candidates from rolling historical snapshots before the final holdout,
+- labels are whether each candidate appears in future buys in each snapshot's forward label window,
 - features reuse slot-1 timing/support signals from heuristic scoring,
-- estimator is logistic regression with class balancing.
+- estimator is logistic regression with class balancing,
+- tuning and final fit use the same rolling-window / forward-chaining temporal path as CatBoost.
 
 Current implementation details:
 
@@ -90,7 +94,7 @@ This model is trained each run when `slot1.model=catboost`:
 - `category_id` is exposed as a categorical feature,
 - estimator is `CatBoostClassifier`,
 - optional hyperparameter tuning runs via config (`slot1_catboost.tune`) using forward-chaining temporal validation on `slot1_hit@1`, with average precision retained as a logged secondary diagnostic and tie-breaker,
-- horizon comparison is controlled by `slot1_supervised`, currently limited to `21`- and `28`-day slot-1 label windows,
+- horizon comparison is controlled by the shared `rolling_windows` config plus slot-1-specific `slot1_validation` settings, currently limited to `21`- and `28`-day slot-1 label windows,
 - final fit always uses the explicitly configured horizon, while the pipeline logs a recommended horizon separately in `slot1_horizon_report.json`.
 
 Important caveat:

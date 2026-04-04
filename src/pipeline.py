@@ -24,10 +24,10 @@ from src.discovery import build_user_intent, mmr_rerank_topk, retrieve_candidate
 from src.embeddings import build_user_embedding_profile, ensure_item_embeddings
 from src.eval import aggregate_metrics, analyze_candidate_pool, eval_slot1, eval_slots_2_5, split_train_eval
 from src.io_utils import load_catalog_ndjson, load_user_events, prepare_catalog_features
+from src.rolling_windows import resolve_rolling_windows_cfg
 from src.slot1 import build_slot1_stats, score_slot1_candidates, select_slot1
 from src.slot1_catboost import train_slot1_catboost_model
 from src.slot1_logistic import score_slot1_candidates_with_model, train_slot1_logistic_model
-from src.slot1_supervised import resolve_slot1_eval_window
 
 try:
     import yaml
@@ -127,11 +127,12 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
     # Temporal split boundaries. All training must use dates strictly before cutoff.
     cutoff = cfg.get("split", {}).get("cutoff_date", "2025-02-01")
     eval_end = cfg.get("split", {}).get("eval_end_date", "2025-03-01")
-    slot1_eval_end, slot1_supervised_cfg = resolve_slot1_eval_window(
+    rolling_windows_cfg = resolve_rolling_windows_cfg(
         cfg=cfg,
         final_cutoff=cutoff,
         final_eval_end=eval_end,
     )
+    slot1_eval_end = rolling_windows_cfg["configured_label_end_date"]
 
     # Load user events and build train/eval slices for each user.
     per_user: dict[str, dict] = {}
@@ -198,14 +199,14 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         )
     slot1_model_report.update(
         {
-            "slot1_horizon_days": int(slot1_supervised_cfg["label_horizon_days"]),
+            "slot1_horizon_days": int(rolling_windows_cfg["label_horizon_days"]),
             "slot1_eval_end_date": slot1_eval_end,
-            "configured_horizon_days": int(slot1_supervised_cfg["label_horizon_days"]),
+            "configured_horizon_days": int(rolling_windows_cfg["label_horizon_days"]),
             "recommended_horizon_days": int(
-                slot1_model_bundle.get("recommended_horizon_days", slot1_supervised_cfg["label_horizon_days"])
+                slot1_model_bundle.get("recommended_horizon_days", rolling_windows_cfg["label_horizon_days"])
             )
             if slot1_model_bundle
-            else int(slot1_supervised_cfg["label_horizon_days"]),
+            else int(rolling_windows_cfg["label_horizon_days"]),
         }
     )
     _write_json_outputs(
@@ -391,12 +392,12 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
 
     metrics_payload = aggregate_metrics(metric_rows)
     metrics_payload["run_id"] = run_id
-    metrics_payload["slot1_horizon_days"] = int(slot1_supervised_cfg["label_horizon_days"])
+    metrics_payload["slot1_horizon_days"] = int(rolling_windows_cfg["label_horizon_days"])
     metrics_payload["slot1_eval_end_date"] = slot1_eval_end
-    metrics_payload["configured_horizon_days"] = int(slot1_supervised_cfg["label_horizon_days"])
+    metrics_payload["configured_horizon_days"] = int(rolling_windows_cfg["label_horizon_days"])
     metrics_payload["recommended_horizon_days"] = int(
-        slot1_model_bundle.get("recommended_horizon_days", slot1_supervised_cfg["label_horizon_days"])
-    ) if slot1_model_bundle else int(slot1_supervised_cfg["label_horizon_days"])
+        slot1_model_bundle.get("recommended_horizon_days", rolling_windows_cfg["label_horizon_days"])
+    ) if slot1_model_bundle else int(rolling_windows_cfg["label_horizon_days"])
     _write_json_outputs(
         base_dir=artifacts_dir,
         run_dir=run_artifacts_dir,

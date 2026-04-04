@@ -3,14 +3,11 @@ import unittest
 import pandas as pd
 
 from src.eval import split_train_eval
+from src.rolling_windows import build_forward_chaining_folds, resolve_rolling_windows_cfg
 from src.slot1_catboost import CATBOOST_AVAILABLE, train_slot1_catboost_model
 from src.slot1 import build_slot1_stats, score_slot1_candidates
 from src.slot1_logistic import score_slot1_candidates_with_model, train_slot1_logistic_model
-from src.slot1_supervised import (
-    build_forward_chaining_slot1_folds,
-    build_slot1_supervised_snapshots,
-    resolve_slot1_supervised_cfg,
-)
+from src.slot1_temporal import build_slot1_rolling_snapshots
 
 
 class Slot1Tests(unittest.TestCase):
@@ -127,7 +124,7 @@ class Slot1Tests(unittest.TestCase):
         }
         cfg = {
             "slot1": {"min_days_since_last_buy": 3, "min_prob_threshold": 0.0},
-            "slot1_supervised": {
+            "rolling_windows": {
                 "label_horizon_days": 21,
                 "horizon_grid_days": [21, 28],
                 "snapshot_start_date": "2024-12-01",
@@ -135,7 +132,7 @@ class Slot1Tests(unittest.TestCase):
             },
         }
 
-        snapshots = build_slot1_supervised_snapshots(
+        snapshots = build_slot1_rolling_snapshots(
             per_user=per_user,
             catalog_df=self.catalog,
             cfg=cfg,
@@ -172,7 +169,7 @@ class Slot1Tests(unittest.TestCase):
         }
         cfg = {
             "slot1": {"min_days_since_last_buy": 3, "min_prob_threshold": 0.0},
-            "slot1_supervised": {
+            "rolling_windows": {
                 "label_horizon_days": 28,
                 "horizon_grid_days": [21, 28],
                 "snapshot_start_date": "2024-08-01",
@@ -180,7 +177,7 @@ class Slot1Tests(unittest.TestCase):
             },
         }
 
-        snapshots = build_slot1_supervised_snapshots(
+        snapshots = build_slot1_rolling_snapshots(
             per_user=per_user,
             catalog_df=self.catalog,
             cfg=cfg,
@@ -188,7 +185,7 @@ class Slot1Tests(unittest.TestCase):
             final_eval_end="2025-03-01",
             horizon_days=28,
         )
-        folds = build_forward_chaining_slot1_folds(snapshots, validation_start_date="2024-10-01")
+        folds = build_forward_chaining_folds(snapshots, validation_start_date="2024-10-01")
 
         self.assertTrue(folds)
         for fold in folds:
@@ -199,7 +196,7 @@ class Slot1Tests(unittest.TestCase):
 
     def test_supervised_cfg_rejects_snapshots_on_final_holdout_boundary(self) -> None:
         cfg = {
-            "slot1_supervised": {
+            "rolling_windows": {
                 "label_horizon_days": 21,
                 "snapshot_start_date": "2025-02-01",
                 "validation_start_date": "2025-02-01",
@@ -207,44 +204,45 @@ class Slot1Tests(unittest.TestCase):
         }
 
         with self.assertRaisesRegex(ValueError, "snapshot_start_date"):
-            resolve_slot1_supervised_cfg(
+            resolve_rolling_windows_cfg(
                 cfg=cfg,
                 final_cutoff="2025-02-01",
                 final_eval_end="2025-03-01",
             )
 
     def test_logistic_baseline_training_and_scoring(self) -> None:
-        u1_train = pd.DataFrame(
+        u1_events = pd.DataFrame(
             [
-                {"user_id": "u1", "date": "2024-01-01", "type": "buy", "item_id": 1001},
-                {"user_id": "u1", "date": "2024-01-12", "type": "buy", "item_id": 1001},
-                {"user_id": "u1", "date": "2024-01-03", "type": "buy", "item_id": 1002},
-                {"user_id": "u1", "date": "2024-01-28", "type": "buy", "item_id": 1002},
-            ]
-        )
-        u1_eval = pd.DataFrame(
-            [
+                {"user_id": "u1", "date": "2024-08-01", "type": "buy", "item_id": 1001},
+                {"user_id": "u1", "date": "2024-08-15", "type": "buy", "item_id": 1001},
+                {"user_id": "u1", "date": "2024-09-01", "type": "buy", "item_id": 1002},
+                {"user_id": "u1", "date": "2024-09-15", "type": "buy", "item_id": 1002},
+                {"user_id": "u1", "date": "2024-10-10", "type": "buy", "item_id": 1001},
+                {"user_id": "u1", "date": "2024-11-10", "type": "buy", "item_id": 1002},
+                {"user_id": "u1", "date": "2024-12-10", "type": "buy", "item_id": 1001},
+                {"user_id": "u1", "date": "2025-01-10", "type": "buy", "item_id": 1002},
                 {"user_id": "u1", "date": "2025-02-10", "type": "buy", "item_id": 1001},
             ]
         )
-        u2_train = pd.DataFrame(
+        u2_events = pd.DataFrame(
             [
-                {"user_id": "u2", "date": "2024-01-02", "type": "buy", "item_id": 1001},
-                {"user_id": "u2", "date": "2024-01-15", "type": "buy", "item_id": 1001},
-                {"user_id": "u2", "date": "2024-01-05", "type": "buy", "item_id": 1002},
-                {"user_id": "u2", "date": "2024-01-20", "type": "buy", "item_id": 1002},
-            ]
-        )
-        u2_eval = pd.DataFrame(
-            [
+                {"user_id": "u2", "date": "2024-08-05", "type": "buy", "item_id": 1001},
+                {"user_id": "u2", "date": "2024-08-20", "type": "buy", "item_id": 1001},
+                {"user_id": "u2", "date": "2024-09-05", "type": "buy", "item_id": 1002},
+                {"user_id": "u2", "date": "2024-09-25", "type": "buy", "item_id": 1002},
+                {"user_id": "u2", "date": "2024-10-15", "type": "buy", "item_id": 1002},
+                {"user_id": "u2", "date": "2024-11-15", "type": "buy", "item_id": 1001},
+                {"user_id": "u2", "date": "2024-12-15", "type": "buy", "item_id": 1002},
+                {"user_id": "u2", "date": "2025-01-15", "type": "buy", "item_id": 1001},
                 {"user_id": "u2", "date": "2025-02-11", "type": "buy", "item_id": 1002},
             ]
         )
 
-        per_user = {
-            "u1": {"train": u1_train, "eval": u1_eval},
-            "u2": {"train": u2_train, "eval": u2_eval},
-        }
+        per_user = {}
+        for user_id, events in {"u1": u1_events, "u2": u2_events}.items():
+            train_df, eval_df = split_train_eval(events, cutoff="2025-02-01", eval_end="2025-03-01")
+            per_user[user_id] = {"events": events, "train": train_df, "eval": eval_df}
+
         train_events = {uid: data["train"] for uid, data in per_user.items()}
         stats = build_slot1_stats(train_events, self.catalog)
 
@@ -253,13 +251,25 @@ class Slot1Tests(unittest.TestCase):
             cutoff="2025-02-01",
             stats=stats,
             catalog_df=self.catalog,
-            cfg={"slot1": {"min_days_since_last_buy": 3, "min_prob_threshold": 0.55}},
+            cfg={
+                "slot1": {"min_days_since_last_buy": 3, "min_prob_threshold": 0.55},
+                "split": {"cutoff_date": "2025-02-01", "eval_end_date": "2025-03-01"},
+                "rolling_windows": {
+                    "label_horizon_days": 28,
+                    "horizon_grid_days": [21, 28],
+                    "snapshot_start_date": "2024-08-01",
+                    "validation_start_date": "2024-10-01",
+                },
+            },
         )
         self.assertTrue(model_bundle.get("enabled", False))
+        self.assertIn("training_snapshot_dates", model_bundle)
+        self.assertTrue(all(date < "2025-02-01" for date in model_bundle["training_snapshot_dates"]))
+        self.assertIn("horizon_report", model_bundle)
 
         scored = score_slot1_candidates(
             user_id="u1",
-            user_train_df=u1_train,
+            user_train_df=per_user["u1"]["train"],
             ref_date=pd.Timestamp("2025-02-01"),
             stats=stats,
             catalog_df=self.catalog,
@@ -272,37 +282,38 @@ class Slot1Tests(unittest.TestCase):
         self.assertIn("heuristic_prob", rescored.columns)
 
     def test_logistic_tunes_multiple_hyperparameters(self) -> None:
-        u1_train = pd.DataFrame(
+        u1_events = pd.DataFrame(
             [
-                {"user_id": "u1", "date": "2024-01-01", "type": "buy", "item_id": 1001},
-                {"user_id": "u1", "date": "2024-01-12", "type": "buy", "item_id": 1001},
-                {"user_id": "u1", "date": "2024-01-03", "type": "buy", "item_id": 1002},
-                {"user_id": "u1", "date": "2024-01-28", "type": "buy", "item_id": 1002},
-            ]
-        )
-        u1_eval = pd.DataFrame(
-            [
+                {"user_id": "u1", "date": "2024-08-01", "type": "buy", "item_id": 1001},
+                {"user_id": "u1", "date": "2024-08-15", "type": "buy", "item_id": 1001},
+                {"user_id": "u1", "date": "2024-09-01", "type": "buy", "item_id": 1002},
+                {"user_id": "u1", "date": "2024-09-15", "type": "buy", "item_id": 1002},
+                {"user_id": "u1", "date": "2024-10-10", "type": "buy", "item_id": 1001},
+                {"user_id": "u1", "date": "2024-11-10", "type": "buy", "item_id": 1002},
+                {"user_id": "u1", "date": "2024-12-10", "type": "buy", "item_id": 1001},
+                {"user_id": "u1", "date": "2025-01-10", "type": "buy", "item_id": 1002},
                 {"user_id": "u1", "date": "2025-02-10", "type": "buy", "item_id": 1001},
             ]
         )
-        u2_train = pd.DataFrame(
+        u2_events = pd.DataFrame(
             [
-                {"user_id": "u2", "date": "2024-01-02", "type": "buy", "item_id": 1001},
-                {"user_id": "u2", "date": "2024-01-15", "type": "buy", "item_id": 1001},
-                {"user_id": "u2", "date": "2024-01-05", "type": "buy", "item_id": 1002},
-                {"user_id": "u2", "date": "2024-01-20", "type": "buy", "item_id": 1002},
-            ]
-        )
-        u2_eval = pd.DataFrame(
-            [
+                {"user_id": "u2", "date": "2024-08-05", "type": "buy", "item_id": 1001},
+                {"user_id": "u2", "date": "2024-08-20", "type": "buy", "item_id": 1001},
+                {"user_id": "u2", "date": "2024-09-05", "type": "buy", "item_id": 1002},
+                {"user_id": "u2", "date": "2024-09-25", "type": "buy", "item_id": 1002},
+                {"user_id": "u2", "date": "2024-10-15", "type": "buy", "item_id": 1002},
+                {"user_id": "u2", "date": "2024-11-15", "type": "buy", "item_id": 1001},
+                {"user_id": "u2", "date": "2024-12-15", "type": "buy", "item_id": 1002},
+                {"user_id": "u2", "date": "2025-01-15", "type": "buy", "item_id": 1001},
                 {"user_id": "u2", "date": "2025-02-11", "type": "buy", "item_id": 1002},
             ]
         )
 
-        per_user = {
-            "u1": {"train": u1_train, "eval": u1_eval},
-            "u2": {"train": u2_train, "eval": u2_eval},
-        }
+        per_user = {}
+        for user_id, events in {"u1": u1_events, "u2": u2_events}.items():
+            train_df, eval_df = split_train_eval(events, cutoff="2025-02-01", eval_end="2025-03-01")
+            per_user[user_id] = {"events": events, "train": train_df, "eval": eval_df}
+
         train_events = {uid: data["train"] for uid, data in per_user.items()}
         stats = build_slot1_stats(train_events, self.catalog)
 
@@ -313,9 +324,15 @@ class Slot1Tests(unittest.TestCase):
             catalog_df=self.catalog,
             cfg={
                 "slot1": {"min_days_since_last_buy": 3, "min_prob_threshold": 0.55},
+                "split": {"cutoff_date": "2025-02-01", "eval_end_date": "2025-03-01"},
+                "rolling_windows": {
+                    "label_horizon_days": 28,
+                    "horizon_grid_days": [21, 28],
+                    "snapshot_start_date": "2024-08-01",
+                    "validation_start_date": "2024-10-01",
+                },
                 "slot1_logistic": {
                     "tune": True,
-                    "cv_folds": 2,
                     "c_values": [0.01, 1.0],
                     "penalties": ["l1", "l2"],
                     "solvers": ["liblinear"],
@@ -335,6 +352,7 @@ class Slot1Tests(unittest.TestCase):
         self.assertIn(model_bundle.get("fit_intercept"), {True, False})
         self.assertIn("cv_scores_by_params", model_bundle)
         self.assertTrue(len(model_bundle["cv_scores_by_params"]) > 1)
+        self.assertIn("horizon_report", model_bundle)
 
     def test_catboost_training_and_scoring_or_clear_missing_dependency(self) -> None:
         u1_train = pd.DataFrame(
