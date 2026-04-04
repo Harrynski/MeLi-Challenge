@@ -51,12 +51,23 @@ class PipelineIntegrationTests(unittest.TestCase):
             rec_path = Path(tmp_dir) / "artifacts" / "recommendations.json"
             metrics_path = Path(tmp_dir) / "artifacts" / "metrics.json"
             retrieval_path = Path(tmp_dir) / "artifacts" / "retrieval_metrics.json"
+            slot1_model_report = Path(tmp_dir) / "artifacts" / "slot1_model_report.json"
+            runs_dir = Path(tmp_dir) / "artifacts" / "runs"
             self.assertTrue(rec_path.exists())
             self.assertTrue(metrics_path.exists())
             self.assertTrue(retrieval_path.exists())
+            self.assertTrue(slot1_model_report.exists())
+            self.assertTrue(runs_dir.exists())
+            run_dirs = [p for p in runs_dir.iterdir() if p.is_dir()]
+            self.assertEqual(len(run_dirs), 1)
+            self.assertTrue((run_dirs[0] / "recommendations.json").exists())
+            self.assertTrue((run_dirs[0] / "metrics.json").exists())
+            self.assertTrue((run_dirs[0] / "retrieval_metrics.json").exists())
+            self.assertTrue((run_dirs[0] / "slot1_model_report.json").exists())
 
             recs = json.loads(rec_path.read_text(encoding="utf-8"))
             metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+            self.assertIn("run_id", metrics)
 
             self.assertEqual(len(recs), 5)
             for row in recs:

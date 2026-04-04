@@ -9,6 +9,7 @@ split:
   eval_end_date: "2025-03-01"
 
 slot1:
+  model: heuristic
   min_days_since_last_buy: 3
   min_prob_threshold: 0.55
 

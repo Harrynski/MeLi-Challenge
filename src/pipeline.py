@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -10,6 +11,7 @@ from src.embeddings import build_user_embedding_profile, ensure_item_embeddings
 from src.eval import aggregate_metrics, analyze_candidate_pool, eval_slot1, eval_slots_2_5, split_train_eval
 from src.io_utils import load_catalog_ndjson, load_user_events, prepare_catalog_features
 from src.slot1 import build_slot1_stats, score_slot1_candidates, select_slot1
+from src.slot1_logistic import score_slot1_candidates_with_model, train_slot1_logistic_model
 
 try:
     import yaml
@@ -43,12 +45,39 @@ def _fill_top_quality(
     return ids
 
 
-def run(cfg_path: str) -> None:
+def _make_run_artifacts_dir(base_dir: Path) -> tuple[Path, str]:
+    runs_dir = base_dir / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_dir = runs_dir / run_id
+    suffix = 1
+    while run_dir.exists():
+        run_id = f"{run_id}-{suffix}"
+        run_dir = runs_dir / run_id
+        suffix += 1
+    run_dir.mkdir(parents=True, exist_ok=False)
+    return run_dir, run_id
+
+
+def _write_json_outputs(base_dir: Path, run_dir: Path, filename: str, payload: dict | list) -> None:
+    # Keep stable top-level files for convenience while preserving each run in runs/<timestamp>/.
+    for out_dir in (base_dir, run_dir):
+        with (out_dir / filename).open("w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
     cfg = _load_cfg(cfg_path)
+    if slot1_model_override:
+        cfg.setdefault("slot1", {})
+        cfg["slot1"] = dict(cfg["slot1"])
+        cfg["slot1"]["model"] = str(slot1_model_override).strip().lower()
 
     data_dir = Path(cfg.get("paths", {}).get("data_dir", "data"))
     artifacts_dir = Path(cfg.get("paths", {}).get("artifacts_dir", "artifacts"))
     artifacts_dir.mkdir(parents=True, exist_ok=True)
+    run_artifacts_dir, run_id = _make_run_artifacts_dir(artifacts_dir)
 
     catalog_path = data_dir / cfg.get("paths", {}).get("catalog_file", "MLA_150K_2025.json")
     user_glob = cfg.get("paths", {}).get("user_glob", "user*_activity.json")
@@ -79,6 +108,40 @@ def run(cfg_path: str) -> None:
         train_events_by_user[user_id] = train_df
 
     slot1_stats = build_slot1_stats(train_events_by_user, catalog_df)
+    slot1_model_type = str(cfg.get("slot1", {}).get("model", "heuristic")).strip().lower()
+    slot1_model_bundle: dict | None = None
+    if slot1_model_type == "logistic":
+        slot1_model_bundle = train_slot1_logistic_model(
+            per_user=per_user,
+            cutoff=cutoff,
+            stats=slot1_stats,
+            catalog_df=catalog_df,
+            cfg=cfg,
+        )
+
+    slot1_model_report = {
+        "run_id": run_id,
+        "requested_model": slot1_model_type,
+        "active_model": (
+            "logistic_regression"
+            if slot1_model_bundle and bool(slot1_model_bundle.get("enabled", False))
+            else "heuristic"
+        ),
+    }
+    if slot1_model_bundle:
+        slot1_model_report.update(
+            {
+                k: v
+                for k, v in slot1_model_bundle.items()
+                if k not in {"model"}
+            }
+        )
+    _write_json_outputs(
+        base_dir=artifacts_dir,
+        run_dir=run_artifacts_dir,
+        filename="slot1_model_report.json",
+        payload=slot1_model_report,
+    )
 
     # Enrich evaluation cfg with lightweight metadata lookup for ILD.
     item_lookup = {
@@ -107,7 +170,14 @@ def run(cfg_path: str) -> None:
             catalog_df=catalog_df,
             cfg=cfg,
         )
+        slot1_scored = score_slot1_candidates_with_model(slot1_scored, slot1_model_bundle)
         slot1_pick = select_slot1(slot1_scored, cfg)
+        if slot1_model_bundle and bool(slot1_model_bundle.get("enabled", False)):
+            if slot1_pick["method"] == "probability":
+                slot1_pick["method"] = "logistic_probability"
+            elif slot1_pick["method"] == "fallback_due_freq":
+                slot1_pick["method"] = "logistic_fallback_due_freq"
+            slot1_pick["explanation"]["model"] = "logistic_regression"
         slot1_item = slot1_pick["item_id"]
 
         intent = build_user_intent(user_train, catalog_df, ref_date=ref_date, cfg=cfg)
@@ -211,13 +281,27 @@ def run(cfg_path: str) -> None:
             **retrieval_metrics,
         })
 
-    with (artifacts_dir / "recommendations.json").open("w", encoding="utf-8") as f:
-        json.dump(recommendations, f, ensure_ascii=False, indent=2)
+    _write_json_outputs(
+        base_dir=artifacts_dir,
+        run_dir=run_artifacts_dir,
+        filename="recommendations.json",
+        payload=recommendations,
+    )
 
     metrics_payload = aggregate_metrics(metric_rows)
-    with (artifacts_dir / "metrics.json").open("w", encoding="utf-8") as f:
-        json.dump(metrics_payload, f, ensure_ascii=False, indent=2)
+    metrics_payload["run_id"] = run_id
+    _write_json_outputs(
+        base_dir=artifacts_dir,
+        run_dir=run_artifacts_dir,
+        filename="metrics.json",
+        payload=metrics_payload,
+    )
 
     retrieval_payload = aggregate_metrics(retrieval_rows)
-    with (artifacts_dir / "retrieval_metrics.json").open("w", encoding="utf-8") as f:
-        json.dump(retrieval_payload, f, ensure_ascii=False, indent=2)
+    retrieval_payload["run_id"] = run_id
+    _write_json_outputs(
+        base_dir=artifacts_dir,
+        run_dir=run_artifacts_dir,
+        filename="retrieval_metrics.json",
+        payload=retrieval_payload,
+    )
