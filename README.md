@@ -38,7 +38,6 @@ Detailed rationale and option-by-option review:
 - `src/rolling_windows.py` - shared rolling-window and forward-chaining helpers for temporal model validation.
 - `src/slot1_temporal.py` - slot-1-specific snapshot labeling and temporal training helpers.
 - `src/slot1_training.py` - shared supervised slot-1 feature-frame and training-table builders.
-- `src/slot1_supervised.py` - backward-compatible shim for older slot-1 temporal imports.
 - `src/discovery.py` - slots 2-5 retrieval/scoring/reranking.
 - `src/embeddings.py` - item embedding artifacts, train-only user embeddings, semantic similarity features.
 - `src/eval.py` - split and metrics.
@@ -216,6 +215,7 @@ Supervised slot-1 rolling-validation summary with:
 - **Temporal split:** train `< 2025-02-01`, evaluate `2025-02-01` to `2025-03-01`.
 - **Rolling windows:** `rolling_windows` controls the horizon-specific label window `[cutoff_date, cutoff_date + label_horizon_days)`, defaulting to `28` days.
 - **Slot 1 temporal selection:** `slot1_validation` controls slot-1-specific temporal settings like selection metric, tie-break metric, and candidate-pool policy.
+- **Legacy config compatibility:** the old `slot1_supervised` config key is still accepted as an alias while the repo finishes migrating to `rolling_windows`.
 - **Slot 1 final evaluation:** discovery still uses the full February 2025 holdout month, while slot-1 metrics use the configured shorter horizon window.
 - **Slot 1 threshold:** min `days_since_last_buy >= 3`, select if `p >= 0.55`, else fallback due+freq.
 - **Supervised slot-1 configs:** `configs/logistic.yaml` keeps the calibrated baseline, while `configs/catboost.yaml` uses `min_prob_threshold=0.0` so slot-1 selection follows the learned ranking directly.

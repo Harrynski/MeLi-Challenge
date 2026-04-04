@@ -21,7 +21,6 @@ Slot 1 now has three implementations, all active in the codebase:
 - `src/rolling_windows.py`: shared rolling-window and forward-chaining helpers intended to be reusable beyond slot 1.
 - `src/slot1_temporal.py`: slot-1-specific snapshot labeling and temporal training helpers layered on top of the generic rolling-window machinery.
 - `src/slot1_training.py`: shared slot-1 feature-frame and labeled training-table builders reused by the supervised models.
-- `src/slot1_supervised.py`: backward-compatible shim kept for older slot-1 temporal imports.
 
 The pipeline chooses via config:
 

@@ -9,7 +9,6 @@ For the latest repo state, future agents should also read `README.md`, `agent.md
 - `src/rolling_windows.py` now contains the shared rolling-window and forward-chaining logic for supervised training.
 - `src/slot1_temporal.py` and `src/slot1_training.py` now contain the slot-1-specific temporal and training-table helpers.
 - both `src/slot1_logistic.py` and `src/slot1_catboost.py` use that same rolling temporal path,
-- `src/slot1_supervised.py` is now a backward-compatible shim rather than the main implementation surface.
 
 When this document disagrees with current code behavior, treat the current code and the newer handoff docs as authoritative.
 

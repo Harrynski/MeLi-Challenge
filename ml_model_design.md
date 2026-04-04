@@ -12,7 +12,6 @@ This document started as a forward-looking design brief. Parts of it are now his
 - `src/slot1_temporal.py` layers slot-1-specific snapshot labeling and training-table assembly on top of that shared rolling-window machinery.
 - `src/slot1_training.py` owns the shared slot-1 supervised feature-frame and labeled training-table builders reused by both supervised slot-1 models.
 - `src/slot1_logistic.py` and `src/slot1_catboost.py` now both train from the same rolling historical snapshots and forward-chaining validation path. Logistic no longer uses a one-shot final-split-only training path.
-- `src/slot1_supervised.py` is now a backward-compatible shim for older imports only; new work should target `src/rolling_windows.py` and `src/slot1_temporal.py`.
 - Config has been renamed to separate generic from slot-specific concerns:
   - `rolling_windows` for generic temporal settings,
   - `slot1_validation` for slot-1-specific selection/tie-break settings,
@@ -23,7 +22,7 @@ This document started as a forward-looking design brief. Parts of it are now his
 Current follow-up opportunities, if a future agent is continuing from here:
 
 - reuse `src/rolling_windows.py` for future ranks 2-5 supervised work instead of building a second temporal split path,
-- decide when to remove the legacy `slot1_supervised` shim and config alias after downstream docs/callers no longer depend on them,
+- decide when to remove the legacy `slot1_supervised` config alias after downstream docs/callers no longer depend on it,
 - test broader slot-1 candidate pools beyond repeat-only without breaking the precision-oriented evaluation mindset,
 - extend the same disciplined temporal protocol to discovery rerankers only after candidate recall and feature tables are stable.
 
@@ -789,7 +788,6 @@ Several of the originally proposed modules now exist under more specific names:
 - `src/slot1_training.py`
 - `src/slot1_logistic.py`
 - `src/slot1_catboost.py`
-- `src/slot1_supervised.py` as a compatibility shim only
 
 If discovery ranking becomes supervised later, prefer mirroring this structure:
 
