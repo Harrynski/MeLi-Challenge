@@ -104,14 +104,14 @@ Outputs:
 - `artifacts/item_embeddings.npy`
 - `artifacts/item_embedding_index.json`
 
-For the recommended next discovery experiment path, use the local dense embedding config:
+For an offline-only dense embedding comparison path, use the local dense embedding config:
 
 ```bash
 . .venv/bin/activate
 python run.py --config configs/e5_local.yaml
 ```
 
-This keeps the current retrieval/scoring/MMR pipeline intact while swapping the semantic provider to a reproducible local model (`sentence_transformers` with `intfloat/multilingual-e5-small`). It avoids API quotas, works without an API key, and is now the preferred benchmark path when we want to improve slots 2-5 retrieval quality over the `tfidf_svd` baseline.
+This keeps the current retrieval/scoring/MMR pipeline intact while swapping the semantic provider to a reproducible local model (`sentence_transformers` with `intfloat/multilingual-e5-small`). It avoids API quotas and works without an API key, but as of April 5, 2026 it is not the strongest discovery benchmark in this repo.
 
 The first `e5_local` run downloads model weights from Hugging Face into the user cache. After that, reruns can reuse both the model cache and the repo embedding artifacts.
 
@@ -140,17 +140,20 @@ cp .env.example .env
 python run.py --config configs/gemini_free.yaml
 ```
 
-If you want a smaller first-pass benchmark that is more likely to fit within free-tier limits, use:
+If you want the strongest current API-backed discovery benchmark while staying inside a small free-tier-friendly scope, use:
 
 ```bash
 python run.py --config configs/gemini_free_small.yaml
 ```
 
-Current finding from the first small-scope Gemini smoke test (`20260404T170310Z`):
+Fresh scoped Gemini benchmark on April 5, 2026 (`20260405T131059Z`):
 
-- embeddings completed successfully for `1000` scoped items in `10` API batches,
-- but discovery quality collapsed (`hit@4=0.0`, `recall@4=0.0`, `ndcg@4=0.0`, `candidate_recall=0.0`),
-- so `configs/gemini_free_small.yaml` should be treated as a plumbing/progress-check config, not a fair quality benchmark.
+- embeddings completed successfully for `1000` scoped items,
+- discovery quality materially improved over the TF-IDF baseline,
+- macro metrics reached `hit@4=0.6`, `recall@4=0.0417`, `ndcg@4=0.1265`, `candidate_recall=0.2682`,
+- this is now the best current discovery rerun in the repo.
+
+For a deeper explanation of how this config works and why it currently beats the TF-IDF baseline, see [gemini_free_small.md](/Users/nicnash/Repos/MeLi%20Challenge/gemini_free_small.md).
 
 Equivalent config block:
 
@@ -173,18 +176,24 @@ If you want a different OpenAI-compatible provider later, keep `embeddings.provi
 
 The CLI auto-loads `.env` from the repo root on startup, so you do not need to manually `export` the key each time. Existing shell environment variables still take precedence over values in `.env`.
 
-The Gemini config also sets `embeddings.scope: train_candidate_union`, which means API embeddings are built only for the union of train-time heuristic discovery candidates across users instead of the full catalog. This keeps the experiment reproducible while making free-tier benchmarking more practical.
+The Gemini config also sets `embeddings.scope: train_candidate_union`, which scopes only the embedding artifacts, not the discovery catalog. In this mode, the embedding build includes the union of train-time heuristic discovery candidates plus all train-time interacted items (`buy`/`view`) needed for user semantic profiles. This keeps the experiment reproducible while making free-tier benchmarking more practical without shrinking the actual discovery recommender.
+
+If you set `embeddings.scope_max_items`, it must be at least as large as that mandatory train-interaction seed set or the pipeline fails fast with a clear error.
+
+`discovery.max_candidates` is now a strict cap on the final merged discovery pool after heuristic retrieval, semantic expansion, deduplication, and bought-item exclusion. That keeps `retrieval_metrics.candidate_count` bounded by the configured limit and makes retrieval latency comparisons more trustworthy.
 
 API-backed embedding builds now checkpoint progress batch-by-batch in the artifacts directory. If a run stops mid-build because of quota/rate limits, rerunning with the same config resumes from the saved partial progress instead of starting over.
 
-Current operational limitation: the full `train_candidate_union` scope is about `7,137` items on this dataset, which is still large enough to hit Gemini AI Studio free-tier quota windows during the first build. The resumable checkpointing makes this survivable, but the first full build may still require multiple reruns across quota resets. That is why the local dense config above is the main path for discovery-quality benchmarking, while Gemini remains useful as an optional provider comparison.
+Current operational limitation: Gemini still depends on network access, API latency, and quota windows. The resumable checkpointing makes interrupted runs survivable, but `e5_local` remains the simplest offline-only comparison path while `gemini_free_small` is the strongest current quality benchmark.
 
-Current benchmark status on April 4, 2026:
+Current benchmark status on April 5, 2026:
 
-- TF-IDF baseline `configs/default.yaml` (`20260404T185403Z`): `candidate_recall=0.2268`, `best_future_relevant_rank_pre_rerank=485.5`, `hit@4=0.2`, `recall@4=0.0111`, `ndcg@4=0.0148`, `ild@4=0.9330`
-- Local dense `configs/e5_local.yaml` (`20260404T223715Z`): `candidate_recall=0.2268`, `best_future_relevant_rank_pre_rerank=464.75`, `hit@4=0.0`, `recall@4=0.0`, `ndcg@4=0.0`, `ild@4=0.9639`
-- Interpretation: the first dense run slightly improved the best pre-rerank relevant rank, but it did not improve candidate recall and it materially hurt final ranking quality, so `tfidf_svd` should remain the default provider for now.
-- Next tuning pass should stay focused on `semantic_top_k` and `content_blend_weight` before considering any slots 2-5 reranker work.
+- TF-IDF baseline `configs/default.yaml` (`20260405T023727Z`): `slot1_hit@1=0.4`, `candidate_recall=0.1821`, `best_future_relevant_rank_pre_rerank=501.75`, `hit@4=0.2`, `recall@4=0.0111`, `ndcg@4=0.0148`, `ild@4=0.9380`
+- Logistic slot 1 `configs/logistic.yaml` (`20260405T023751Z`): `slot1_hit@1=0.2`; discovery metrics were unchanged from the TF-IDF baseline
+- CatBoost slot 1 `configs/catboost.yaml` (`20260405T023904Z`): `slot1_hit@1=0.4`; discovery metrics were unchanged from the TF-IDF baseline
+- Local dense `configs/e5_local.yaml` (`20260405T024100Z`): `slot1_hit@1=0.4`, `candidate_recall=0.1821`, `best_future_relevant_rank_pre_rerank=477.0`, `hit@4=0.0`, `recall@4=0.0`, `ndcg@4=0.0`, `ild@4=0.9394`
+- Scoped Gemini `configs/gemini_free_small.yaml` (`20260405T131059Z`): `slot1_hit@1=0.4`, `candidate_recall=0.2682`, `best_future_relevant_rank_pre_rerank=155.0`, `hit@4=0.6`, `recall@4=0.0417`, `ndcg@4=0.1265`, `ild@4=0.9786`
+- Interpretation: after the full-fidelity scope fix and strict final candidate cap, `gemini_free_small` is the best current discovery configuration in the repo. `slot1` remains tied at `0.4` for heuristic, CatBoost, and Gemini-backed discovery runs because slot 1 is largely independent of the discovery embedding provider.
 
 ## Run Tests
 

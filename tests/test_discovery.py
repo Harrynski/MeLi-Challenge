@@ -1,8 +1,22 @@
+from __future__ import annotations
+
 import unittest
+from types import SimpleNamespace
 
 import pandas as pd
 
-from src.discovery import mmr_rerank_topk, score_discovery_candidates
+from src.discovery import mmr_rerank_topk, retrieve_candidates, score_discovery_candidates
+
+
+class _FakeItemStore:
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = rows
+
+    def topk(self, vector, top_k: int, exclude_ids: set[int] | None = None) -> pd.DataFrame:
+        del vector
+        excluded = {int(item_id) for item_id in (exclude_ids or set())}
+        kept = [row for row in self.rows if int(row["item_id"]) not in excluded]
+        return pd.DataFrame(kept[:top_k])
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -83,6 +97,110 @@ class DiscoveryTests(unittest.TestCase):
 
         titles = result["title"].tolist()
         self.assertEqual(len(titles), len(set(titles)))
+
+    def test_retrieve_candidates_caps_final_pool_and_keeps_highest_priority_rows(self) -> None:
+        catalog = pd.DataFrame(
+            [
+                {"item_id": 1, "category_id": 10, "quality_prior": 0.95},
+                {"item_id": 2, "category_id": 10, "quality_prior": 0.90},
+                {"item_id": 3, "category_id": 10, "quality_prior": 0.70},
+                {"item_id": 4, "category_id": 20, "quality_prior": 0.65},
+            ]
+        )
+        intent = {"top_categories": [10], "bought_items": set()}
+        cfg = {
+            "discovery": {
+                "max_candidates": 3,
+                "per_category_limit": 3,
+                "global_quality_fallback": 0,
+            },
+            "embeddings": {"semantic_top_k": 2},
+        }
+        item_store = _FakeItemStore(
+            [
+                {"item_id": 4, "semantic_similarity": 0.99},
+                {"item_id": 2, "semantic_similarity": 0.60},
+            ]
+        )
+        embedding_profile = SimpleNamespace(buy_embedding=None, overall_embedding=object())
+
+        candidates = retrieve_candidates(
+            user_id="user1",
+            user_train_df=pd.DataFrame(),
+            catalog_df=catalog,
+            intent=intent,
+            cfg=cfg,
+            item_store=item_store,
+            embedding_profile=embedding_profile,
+        )
+
+        self.assertEqual(candidates["item_id"].astype(int).tolist(), [2, 1, 3])
+        self.assertEqual(len(candidates), 3)
+
+    def test_retrieve_candidates_uses_item_id_tiebreak_for_final_cap(self) -> None:
+        catalog = pd.DataFrame(
+            [
+                {"item_id": 7, "category_id": 30, "quality_prior": 0.50},
+                {"item_id": 8, "category_id": 30, "quality_prior": 0.50},
+            ]
+        )
+        intent = {"top_categories": [], "bought_items": set()}
+        cfg = {
+            "discovery": {
+                "max_candidates": 1,
+                "per_category_limit": 0,
+                "global_quality_fallback": 0,
+            },
+            "embeddings": {"semantic_top_k": 2},
+        }
+        item_store = _FakeItemStore(
+            [
+                {"item_id": 8, "semantic_similarity": 0.80},
+                {"item_id": 7, "semantic_similarity": 0.80},
+            ]
+        )
+        embedding_profile = SimpleNamespace(buy_embedding=None, overall_embedding=object())
+
+        candidates = retrieve_candidates(
+            user_id="user1",
+            user_train_df=pd.DataFrame(),
+            catalog_df=catalog,
+            intent=intent,
+            cfg=cfg,
+            item_store=item_store,
+            embedding_profile=embedding_profile,
+        )
+
+        self.assertEqual(candidates["item_id"].astype(int).tolist(), [7])
+
+    def test_retrieve_candidates_excludes_bought_items_before_final_cap(self) -> None:
+        catalog = pd.DataFrame(
+            [
+                {"item_id": 1, "category_id": 10, "quality_prior": 0.99},
+                {"item_id": 2, "category_id": 10, "quality_prior": 0.90},
+                {"item_id": 3, "category_id": 10, "quality_prior": 0.80},
+            ]
+        )
+        intent = {"top_categories": [10], "bought_items": {1}}
+        cfg = {
+            "discovery": {
+                "max_candidates": 2,
+                "per_category_limit": 3,
+                "global_quality_fallback": 0,
+            },
+            "embeddings": {"semantic_top_k": 0},
+        }
+
+        candidates = retrieve_candidates(
+            user_id="user1",
+            user_train_df=pd.DataFrame(),
+            catalog_df=catalog,
+            intent=intent,
+            cfg=cfg,
+        )
+
+        self.assertEqual(candidates["item_id"].astype(int).tolist(), [2, 3])
+        self.assertNotIn(1, candidates["item_id"].astype(int).tolist())
 
 
 if __name__ == "__main__":

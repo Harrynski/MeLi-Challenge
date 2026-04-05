@@ -94,8 +94,9 @@ def _resolve_embedding_scope_catalog(
 
     Supported scopes:
     - `full_catalog` (default): embed the full prepared catalog
-    - `train_candidate_union`: embed only the union of heuristic discovery candidates built
-      from train-only user histories at the main cutoff
+    - `train_candidate_union`: embed a reduced catalog used only for the embedding store:
+      all train-time interacted items needed for user semantic profiles plus the union of
+      heuristic discovery candidates built from train-only user histories at the main cutoff
     """
     emb_cfg = cfg.get("embeddings", {})
     scope = str(emb_cfg.get("scope", "full_catalog")).strip().lower()
@@ -107,6 +108,18 @@ def _resolve_embedding_scope_catalog(
             f"Unsupported embeddings.scope '{scope}'. "
             "Expected one of: full_catalog, train_candidate_union."
         )
+
+    prepared_catalog = full_catalog_df.drop_duplicates(subset=["item_id"]).reset_index(drop=True)
+    available_item_ids = set(prepared_catalog["item_id"].astype(int).tolist())
+
+    mandatory_seed_set: set[int] = set()
+    for data in per_user.values():
+        train_df = data.get("train", pd.DataFrame())
+        if train_df.empty or "item_id" not in train_df.columns or "type" not in train_df.columns:
+            continue
+        interacted = train_df[train_df["type"].isin(["buy", "view"])]["item_id"].dropna().astype(int).tolist()
+        mandatory_seed_set.update(int(item_id) for item_id in interacted if int(item_id) in available_item_ids)
+    mandatory_seed_ids = sorted(mandatory_seed_set)
 
     ref_date = pd.to_datetime(cutoff)
     candidate_ids: set[int] = set()
@@ -127,26 +140,42 @@ def _resolve_embedding_scope_catalog(
         candidate_ids.update(batch_ids)
         candidate_frequency.update(batch_ids)
 
-    if not candidate_ids:
-        return full_catalog_df
-
-    scoped_catalog_df = full_catalog_df[full_catalog_df["item_id"].astype(int).isin(candidate_ids)].copy()
-    if scoped_catalog_df.empty:
+    optional_candidate_ids = sorted(candidate_ids - mandatory_seed_set)
+    if not mandatory_seed_ids and not optional_candidate_ids:
         return full_catalog_df
 
     scope_max_items = int(emb_cfg.get("scope_max_items", 0) or 0)
+    if scope_max_items > 0 and len(mandatory_seed_ids) > scope_max_items:
+        raise ValueError(
+            "embeddings.scope_max_items="
+            f"{scope_max_items} is too small for embeddings.scope=train_candidate_union; "
+            f"mandatory train-interaction seeds require {len(mandatory_seed_ids)} items."
+        )
+
+    optional_order = (
+        prepared_catalog.loc[prepared_catalog["item_id"].astype(int).isin(optional_candidate_ids), ["item_id", "quality_prior"]]
+        .assign(scope_candidate_frequency=lambda df: df["item_id"].map(lambda item_id: int(candidate_frequency.get(int(item_id), 0))))
+        .sort_values(
+            ["scope_candidate_frequency", "quality_prior", "item_id"],
+            ascending=[False, False, True],
+        )
+    )
+    optional_ids_ordered = optional_order["item_id"].astype(int).tolist()
+
+    if scope_max_items > 0:
+        remaining_optional_slots = scope_max_items - len(mandatory_seed_ids)
+        optional_ids_ordered = optional_ids_ordered[:remaining_optional_slots]
+
+    selected_ids = mandatory_seed_ids + [
+        item_id for item_id in optional_ids_ordered if item_id not in mandatory_seed_set
+    ]
+    if not selected_ids:
+        return full_catalog_df
+
+    catalog_lookup = prepared_catalog.set_index("item_id", drop=False)
+    scoped_catalog_df = catalog_lookup.loc[selected_ids].reset_index(drop=True)
     if scope_max_items > 0 and len(scoped_catalog_df) > scope_max_items:
-        scoped_catalog_df["scope_candidate_frequency"] = scoped_catalog_df["item_id"].map(
-            lambda item_id: int(candidate_frequency.get(int(item_id), 0))
-        )
-        scoped_catalog_df = (
-            scoped_catalog_df.sort_values(
-                ["scope_candidate_frequency", "quality_prior", "item_id"],
-                ascending=[False, False, True],
-            )
-            .head(scope_max_items)
-            .drop(columns=["scope_candidate_frequency"])
-        )
+        raise AssertionError("Internal error: scoped embedding catalog exceeded validated scope_max_items")
     return scoped_catalog_df.reset_index(drop=True)
 
 
@@ -218,14 +247,14 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         }
         train_events_by_user[user_id] = train_df
 
-    # Discovery can optionally use a reduced embedding catalog scoped from train-only candidates.
-    discovery_catalog_df = _resolve_embedding_scope_catalog(
+    # Discovery can optionally use a reduced embedding catalog for item embeddings only.
+    embedding_catalog_df = _resolve_embedding_scope_catalog(
         full_catalog_df=full_catalog_df,
         per_user=per_user,
         cutoff=cutoff,
         cfg=cfg,
     )
-    item_store = ensure_item_embeddings(discovery_catalog_df, artifacts_dir=artifacts_dir, cfg=cfg)
+    item_store = ensure_item_embeddings(embedding_catalog_df, artifacts_dir=artifacts_dir, cfg=cfg)
 
     # Slot 1: compute shared stats once, then optionally train a supervised rescoring model.
     slot1_stats = build_slot1_stats(train_events_by_user, full_catalog_df)
@@ -355,7 +384,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         # - retrieve candidates (heuristic + optional semantic expansion),
         # - compute component scores (B,C,P,Q,F) and a weighted final score,
         # - diversify top-k with MMR to avoid near-duplicates.
-        intent = build_user_intent(user_train, discovery_catalog_df, ref_date=ref_date, cfg=cfg)
+        intent = build_user_intent(user_train, full_catalog_df, ref_date=ref_date, cfg=cfg)
         embedding_profile = build_user_embedding_profile(
             user_events_df=user_train,
             ref_date=ref_date,
@@ -365,7 +394,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         candidates = retrieve_candidates(
             user_id,
             user_train,
-            discovery_catalog_df,
+            full_catalog_df,
             intent,
             cfg,
             item_store=item_store,
@@ -375,12 +404,12 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
             candidates,
             intent,
             user_train,
-            discovery_catalog_df,
+            full_catalog_df,
             cfg,
             item_store=item_store,
             embedding_profile=embedding_profile,
         )
-        reranked = mmr_rerank_topk(scored, discovery_catalog_df, k=4, cfg=cfg)
+        reranked = mmr_rerank_topk(scored, full_catalog_df, k=4, cfg=cfg)
 
         discovery_items = reranked["item_id"].astype(int).tolist() if not reranked.empty else []
 
@@ -389,7 +418,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         if slot1_item is not None:
             exclude_items.add(int(slot1_item))
 
-        discovery_items = _fill_top_quality(discovery_items, discovery_catalog_df, exclude_ids=exclude_items, k=4)
+        discovery_items = _fill_top_quality(discovery_items, full_catalog_df, exclude_ids=exclude_items, k=4)
 
         carousel = [int(slot1_item)] if slot1_item is not None else []
         carousel.extend(discovery_items)
@@ -397,7 +426,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         if len(carousel) < 5:
             carousel = _fill_top_quality(
                 carousel,
-                discovery_catalog_df,
+                full_catalog_df,
                 exclude_ids=set(exclude_items) | set(carousel),
                 k=5,
             )

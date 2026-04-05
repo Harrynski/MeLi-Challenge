@@ -184,8 +184,7 @@ def retrieve_candidates(
         )
     candidates.append(global_fallback)
 
-    heuristic_cands = pd.concat(candidates, ignore_index=True).drop_duplicates(subset=["item_id"])
-    heuristic_cands = heuristic_cands.head(max_candidates).reset_index(drop=True)
+    heuristic_cands = pd.concat(candidates, ignore_index=True).drop_duplicates(subset=["item_id"]).reset_index(drop=True)
 
     semantic_cands = pd.DataFrame(columns=list(catalog_df.columns) + ["heuristic_candidate", "semantic_candidate", "semantic_similarity"])
     if item_store is not None and embedding_profile is not None and semantic_top_k > 0:
@@ -230,6 +229,15 @@ def retrieve_candidates(
 
     if cands.empty:
         return cands
+
+    cands = cands.sort_values(
+        ["heuristic_candidate", "semantic_candidate", "semantic_similarity", "quality_prior", "item_id"],
+        ascending=[False, False, False, False, True],
+        kind="mergesort",
+    )
+
+    if max_candidates > 0:
+        cands = cands.head(max_candidates)
 
     return cands.reset_index(drop=True)
 

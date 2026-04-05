@@ -799,6 +799,8 @@ def ensure_item_embeddings(catalog_df: pd.DataFrame, artifacts_dir: str | Path, 
     signature = _catalog_signature(catalog_df)
     current_recipe = list(EMBEDDING_TEXT_RECIPE)
     current_provider_settings = _current_provider_settings(cfg, provider)
+    ordered_catalog = catalog_df.drop_duplicates(subset=["item_id"]).reset_index(drop=True)
+    ordered_item_ids = ordered_catalog["item_id"].astype("int64").to_numpy()
 
     force_rebuild = bool(emb_cfg.get("force_rebuild", False))
     if force_rebuild:
@@ -811,10 +813,10 @@ def ensure_item_embeddings(catalog_df: pd.DataFrame, artifacts_dir: str | Path, 
             same_signature = meta.get("catalog_signature") == signature
             same_recipe = meta.get("source_text_recipe") == current_recipe
             same_provider_settings = meta.get("provider_settings") == current_provider_settings
-            if same_provider and same_signature and same_recipe and same_provider_settings:
+            same_item_order = np.array_equal(existing.item_ids, ordered_item_ids)
+            if same_provider and same_signature and same_recipe and same_provider_settings and same_item_order:
                 return existing
 
-    ordered_catalog = catalog_df.drop_duplicates(subset=["item_id"]).sort_values("item_id").reset_index(drop=True)
     embeddings, provider_meta = _build_embeddings_for_provider_with_artifacts(ordered_catalog, cfg, artifacts_path)
 
     metadata = {

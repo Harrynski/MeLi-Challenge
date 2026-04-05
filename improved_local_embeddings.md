@@ -1,5 +1,7 @@
 # Improved Local Embeddings Handoff
 
+Historical note on April 5, 2026: this handoff captures the repo state before the full-fidelity scoped-embeddings fix and the latest Gemini reruns. `configs/gemini_free_small.yaml` is no longer only a plumbing check; the April 5, 2026 benchmark made it the best current discovery configuration. Use [gemini_free_small.md](/Users/nicnash/Repos/MeLi%20Challenge/gemini_free_small.md) for the current Gemini-specific guidance and metric comparison.
+
 ## Summary
 
 This repo’s discovery stack is already in the right overall shape: heuristic retrieval, optional semantic expansion, weighted `B/C/P/Q/F` scoring, then MMR reranking. The practical issue is the semantic provider. API-backed embeddings are now deprioritized for core evaluation because quota windows and network dependence make retrieval benchmarking noisy and slow to iterate.
