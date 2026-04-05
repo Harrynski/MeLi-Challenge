@@ -28,10 +28,12 @@ Detailed rationale and option-by-option review:
 ## Project Structure
 
 - `run.py` - CLI entrypoint.
+- `run_mlops.py` - lifecycle wrapper for tracked batch runs, validation, registration, and promotion.
 - `configs/default.yaml` - default configuration.
 - `configs/e5_local.yaml` - local dense embedding experiment for slots 2-5.
 - `configs/logistic.yaml` - logistic slot-1 baseline configuration.
 - `configs/catboost.yaml` - CatBoost slot-1 configuration.
+- `configs/mlops_local.yaml` - local lifecycle, registry, and promotion configuration.
 - `src/io_utils.py` - data loading and catalog feature preparation.
 - `src/slot1.py` - slot-1 modeling logic.
 - `src/slot1_logistic.py` - supervised logistic slot-1 baseline.
@@ -43,6 +45,9 @@ Detailed rationale and option-by-option review:
 - `src/embeddings.py` - item embedding artifacts, train-only user embeddings, semantic similarity features.
 - `src/eval.py` - split and metrics.
 - `src/pipeline.py` - end-to-end orchestration.
+- `src/mlops/` - manifests, registries, promotion checks, and Airflow-ready task functions.
+- `orchestration/airflow/` - optional Airflow DAG layout and contracts.
+- `discussion/model_training_runbook.md` - step-by-step supervised model training and lifecycle verification guide.
 - `tests/` - unit and integration tests.
 - `artifacts/` - generated outputs.
 
@@ -71,11 +76,15 @@ Run logistic slot-1 with the dedicated config:
 python run.py --config configs/logistic.yaml
 ```
 
+This path trains a supervised Slot-1 model and now persists the model binary under the run-scoped folder.
+
 Run CatBoost slot-1 with the dedicated config:
 
 ```bash
 python run.py --config configs/catboost.yaml
 ```
+
+This also creates a persisted supervised Slot-1 model artifact when CatBoost is installed.
 
 Override the slot-1 heuristics directly from the CLI:
 
@@ -101,8 +110,58 @@ Outputs:
 - `artifacts/runs/<UTC_TIMESTAMP>/retrieval_metrics.json`
 - `artifacts/runs/<UTC_TIMESTAMP>/slot1_model_report.json`
 - `artifacts/runs/<UTC_TIMESTAMP>/slot1_horizon_report.json`
+- `artifacts/runs/<UTC_TIMESTAMP>/models/slot1_model.joblib` for logistic runs
+- `artifacts/runs/<UTC_TIMESTAMP>/models/slot1_model.cbm` for CatBoost runs
 - `artifacts/item_embeddings.npy`
 - `artifacts/item_embedding_index.json`
+
+`configs/default.yaml` keeps `slot1.model: heuristic`, so it does not create a persisted model binary. Use `configs/logistic.yaml` or `configs/catboost.yaml` when you want to verify supervised model artifact creation.
+
+## Run The Lifecycle Wrapper
+
+For the local-first MLOps flow, use `run_mlops.py` instead of `run.py`.
+
+Tracked run:
+
+```bash
+. .venv/bin/activate
+python run_mlops.py run --pipeline-config configs/logistic.yaml --lifecycle-config configs/mlops_local.yaml
+```
+
+Validate a completed run:
+
+```bash
+python run_mlops.py validate --run-id <RUN_ID> --lifecycle-config configs/mlops_local.yaml
+```
+
+Promote a validated run:
+
+```bash
+python run_mlops.py promote --run-id <RUN_ID> --lifecycle-config configs/mlops_local.yaml
+```
+
+Lifecycle outputs:
+
+- `artifacts/runs/<RUN_ID>/airflow_context.json`
+- `artifacts/runs/<RUN_ID>/pipeline_summary.json`
+- `artifacts/runs/<RUN_ID>/run_manifest.json`
+- `artifacts/runs/<RUN_ID>/promotion_report.json`
+- `artifacts/runs/<RUN_ID>/lifecycle_report.json`
+- `artifacts/mlops/run_registry.jsonl`
+- `artifacts/mlops/version_registry.jsonl`
+- `artifacts/mlops/active_deployment.json`
+
+Airflow remains optional in this branch. If you want the local runtime extras:
+
+```bash
+pip install -r requirements-airflow.txt
+```
+
+Useful docs:
+
+- [discussion/mlops_local.md](/Users/nicnash/Repos/MeLi%20Challenge/discussion/mlops_local.md)
+- [discussion/cloud_agnostic_mlops.md](/Users/nicnash/Repos/MeLi%20Challenge/discussion/cloud_agnostic_mlops.md)
+- [discussion/model_training_runbook.md](/Users/nicnash/Repos/MeLi%20Challenge/discussion/model_training_runbook.md)
 
 For an offline-only dense embedding comparison path, use the local dense embedding config:
 

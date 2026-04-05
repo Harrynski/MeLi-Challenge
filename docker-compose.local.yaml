@@ -1,0 +1,24 @@
+services:
+  recommender-batch:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    working_dir: /app
+    env_file:
+      - .env
+    volumes:
+      - .:/app
+      - huggingface-cache:/root/.cache/huggingface
+    command:
+      [
+        "python",
+        "run_mlops.py",
+        "run",
+        "--pipeline-config",
+        "configs/default.yaml",
+        "--lifecycle-config",
+        "configs/mlops_local.yaml"
+      ]
+
+volumes:
+  huggingface-cache:

@@ -1,0 +1,43 @@
+paths:
+  artifacts_dir: artifacts
+  registry_dir: mlops
+  run_registry_file: run_registry.jsonl
+  version_registry_file: version_registry.jsonl
+  active_deployment_file: active_deployment.json
+
+deployment:
+  name: local-batch
+
+promotion:
+  mode: manual
+  required_artifacts:
+    - recommendations.json
+    - metrics.json
+    - retrieval_metrics.json
+    - slot1_model_report.json
+  required_embedding_artifacts:
+    - item_embedding_index.json
+    - item_embeddings.npy
+  gates:
+    - metric: slot1_hit@1
+      max_regression: 0.05
+    - metric: candidate_recall
+      max_regression: 0.05
+    - metric: ndcg@4
+      max_regression: 0.02
+    - metric: ild@4
+      minimum_absolute: 0.85
+
+orchestration:
+  engine: airflow
+  dag_id: recommender_lifecycle
+  owner: mlops
+  schedule: "@daily"
+  promote_on_success: false
+  tasks:
+    - prepare_context
+    - run_pipeline
+    - validate_metrics
+    - register_versions
+    - promote_candidate
+    - publish_report

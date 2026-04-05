@@ -380,6 +380,75 @@ class PipelineIntegrationTests(unittest.TestCase):
             self.assertEqual(index_payload["metadata"]["provider"], "sentence_transformers")
             self.assertEqual(index_payload["metadata"]["model_name"], "intfloat/multilingual-e5-small")
 
+    def test_pipeline_logistic_mode_writes_supervised_model_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg_path = Path(tmp_dir) / "test_logistic_config.yaml"
+            cfg_path.write_text(
+                "\n".join(
+                    [
+                        "paths:",
+                        "  data_dir: data",
+                        f"  artifacts_dir: {tmp_dir}/artifacts",
+                        "  catalog_file: MLA_150K_2025.json",
+                        "  user_glob: user*_activity.json",
+                        "split:",
+                        "  cutoff_date: '2025-02-01'",
+                        "  eval_end_date: '2025-03-01'",
+                        "slot1:",
+                        "  model: logistic",
+                        "  min_days_since_last_buy: 3",
+                        "  min_prob_threshold: 0.55",
+                        "rolling_windows:",
+                        "  label_horizon_days: 28",
+                        "  horizon_grid_days: [21, 28]",
+                        "  snapshot_start_date: '2024-06-01'",
+                        "  validation_start_date: '2024-09-01'",
+                        "  snapshot_cadence: monthly",
+                        "slot1_validation:",
+                        "  candidate_pool: repeat_only",
+                        "  selection_metric: slot1_hit@1",
+                        "  tie_break_metric: average_precision",
+                        "slot1_logistic:",
+                        "  tune: false",
+                        "discovery:",
+                        "  w_behavior: 0.20",
+                        "  w_content: 0.60",
+                        "  w_price: 0.15",
+                        "  w_quality: 0.10",
+                        "  w_freshness: 0.05",
+                        "  mmr_lambda: 0.75",
+                        "  max_same_category_in_4: 2",
+                        "  near_duplicate_title_threshold: 0.9",
+                        "  recent_window_days: 14",
+                        "  max_profile_events: 50",
+                        "  max_candidates: 1000",
+                        "  per_category_limit: 200",
+                        "  global_quality_fallback: 500",
+                        "evaluation:",
+                        "  buy_gain: 3.0",
+                        "  view_gain: 1.0",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            summary = run(str(cfg_path))
+
+            report_path = Path(tmp_dir) / "artifacts" / "slot1_model_report.json"
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            run_dir = Path(summary["run_artifacts_dir"])
+            model_path = run_dir / "models" / "slot1_model.joblib"
+
+            self.assertTrue(model_path.exists())
+            self.assertFalse((Path(tmp_dir) / "artifacts" / "slot1_model.joblib").exists())
+            self.assertEqual(report["requested_model"], "logistic")
+            self.assertEqual(report["active_model"], "logistic_regression")
+            self.assertTrue(report["model_artifact"]["created"])
+            self.assertEqual(report["model_artifact"]["format"], "joblib")
+            self.assertEqual(Path(report["model_artifact"]["path"]), model_path.resolve())
+            self.assertTrue(summary["slot1"]["model_artifact"]["created"])
+            self.assertEqual(summary["slot1"]["model_artifact"]["path"], str(model_path.resolve()))
+
     def test_pipeline_catboost_mode_runs_or_raises_clear_dependency_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             cfg_path = Path(tmp_dir) / "test_catboost_config.yaml"
@@ -439,16 +508,23 @@ class PipelineIntegrationTests(unittest.TestCase):
                     run(str(cfg_path))
                 return
 
-            run(str(cfg_path))
+            summary = run(str(cfg_path))
 
             report_path = Path(tmp_dir) / "artifacts" / "slot1_model_report.json"
             horizon_report_path = Path(tmp_dir) / "artifacts" / "slot1_horizon_report.json"
+            run_dir = Path(summary["run_artifacts_dir"])
+            model_path = run_dir / "models" / "slot1_model.cbm"
             self.assertTrue(report_path.exists())
             self.assertTrue(horizon_report_path.exists())
+            self.assertTrue(model_path.exists())
+            self.assertFalse((Path(tmp_dir) / "artifacts" / "slot1_model.cbm").exists())
             report = json.loads(report_path.read_text(encoding="utf-8"))
             self.assertEqual(report["requested_model"], "catboost")
             self.assertEqual(report["active_model"], "catboost_classifier")
             self.assertEqual(report["configured_horizon_days"], 28)
+            self.assertTrue(report["model_artifact"]["created"])
+            self.assertEqual(report["model_artifact"]["format"], "cbm")
+            self.assertEqual(Path(report["model_artifact"]["path"]), model_path.resolve())
 
     def test_pipeline_slot1_uses_horizon_specific_eval_window_while_discovery_uses_full_month(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

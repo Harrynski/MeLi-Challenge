@@ -14,6 +14,7 @@ High-level flow (called by `run.py`):
    - write JSON artifacts (latest + per-run snapshots).
 """
 
+import hashlib
 import json
 from collections import Counter
 from datetime import datetime, timezone
@@ -29,6 +30,11 @@ from src.rolling_windows import resolve_rolling_windows_cfg
 from src.slot1 import build_slot1_stats, score_slot1_candidates, select_slot1
 from src.slot1_catboost import train_slot1_catboost_model
 from src.slot1_logistic import score_slot1_candidates_with_model, train_slot1_logistic_model
+
+try:
+    import joblib
+except ImportError:  # pragma: no cover
+    joblib = None  # type: ignore[assignment]
 
 try:
     import yaml
@@ -67,10 +73,18 @@ def _fill_top_quality(
     return ids
 
 
-def _make_run_artifacts_dir(base_dir: Path) -> tuple[Path, str]:
-    """Create a unique `runs/<UTC_TIMESTAMP>/` directory and return (path, run_id)."""
+def _make_run_artifacts_dir(base_dir: Path, requested_run_id: str | None = None) -> tuple[Path, str]:
+    """Create or reuse a `runs/<run_id>/` directory and return (path, run_id)."""
     runs_dir = base_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
+
+    if requested_run_id is not None:
+        run_id = str(requested_run_id).strip()
+        if not run_id:
+            raise ValueError("requested_run_id cannot be empty")
+        run_dir = runs_dir / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return run_dir, run_id
 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_dir = runs_dir / run_id
@@ -187,7 +201,63 @@ def _write_json_outputs(base_dir: Path, run_dir: Path, filename: str, payload: d
             json.dump(payload, f, ensure_ascii=False, indent=2)
 
 
-def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _empty_model_artifact() -> dict:
+    return {
+        "created": False,
+        "path": None,
+        "format": None,
+        "sha256": None,
+        "size_bytes": None,
+    }
+
+
+def _persist_slot1_model_artifact(model_bundle: dict | None, run_dir: Path) -> dict:
+    artifact = _empty_model_artifact()
+    if not model_bundle or not bool(model_bundle.get("enabled", False)):
+        return artifact
+
+    model = model_bundle.get("model")
+    if model is None:
+        return artifact
+
+    model_name = str(model_bundle.get("model_name", "")).strip().lower()
+    models_dir = run_dir / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+
+    if model_name == "logistic_regression":
+        if joblib is None:  # pragma: no cover
+            raise RuntimeError("Persisting slot1 logistic models requires the 'joblib' package.")
+        artifact_path = models_dir / "slot1_model.joblib"
+        joblib.dump(model, artifact_path)
+        artifact_format = "joblib"
+    elif model_name == "catboost_classifier":
+        artifact_path = models_dir / "slot1_model.cbm"
+        model.save_model(str(artifact_path))
+        artifact_format = "cbm"
+    else:
+        return artifact
+
+    artifact.update(
+        {
+            "created": True,
+            "path": str(artifact_path.resolve()),
+            "format": artifact_format,
+            "sha256": _sha256_file(artifact_path),
+            "size_bytes": int(artifact_path.stat().st_size),
+        }
+    )
+    return artifact
+
+
+def run(cfg_path: str, slot1_model_override: str | None = None, run_id: str | None = None) -> dict:
     """
     Run the full offline pipeline and write artifacts under `artifacts/`.
 
@@ -207,7 +277,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
     data_dir = Path(cfg.get("paths", {}).get("data_dir", "data"))
     artifacts_dir = Path(cfg.get("paths", {}).get("artifacts_dir", "artifacts"))
     artifacts_dir.mkdir(parents=True, exist_ok=True)
-    run_artifacts_dir, run_id = _make_run_artifacts_dir(artifacts_dir)
+    run_artifacts_dir, run_id = _make_run_artifacts_dir(artifacts_dir, requested_run_id=run_id)
 
     catalog_path = data_dir / cfg.get("paths", {}).get("catalog_file", "MLA_150K_2025.json")
     user_glob = cfg.get("paths", {}).get("user_glob", "user*_activity.json")
@@ -284,6 +354,8 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
                 "Install the updated requirements and rerun the pipeline."
             )
 
+    slot1_model_artifact = _persist_slot1_model_artifact(slot1_model_bundle, run_artifacts_dir)
+
     # Emit a model report even when falling back to heuristic (for reproducibility).
     slot1_model_report = {
         "run_id": run_id,
@@ -293,6 +365,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
             if slot1_model_bundle and bool(slot1_model_bundle.get("enabled", False))
             else "heuristic"
         ),
+        "model_artifact": dict(slot1_model_artifact),
     }
     if slot1_model_bundle:
         slot1_model_report.update(
@@ -523,3 +596,30 @@ def run(cfg_path: str, slot1_model_override: str | None = None) -> None:
         filename="retrieval_metrics.json",
         payload=retrieval_payload,
     )
+
+    embedding_metadata = dict(item_store.metadata) if item_store is not None else None
+    return {
+        "run_id": run_id,
+        "artifacts_dir": str(artifacts_dir.resolve()),
+        "run_artifacts_dir": str(run_artifacts_dir.resolve()),
+        "paths": {
+            "cfg_path": str(Path(cfg_path).resolve()),
+            "data_dir": str(data_dir.resolve()),
+            "catalog_path": str(catalog_path.resolve()),
+            "user_glob": str(user_glob),
+            "user_files": [str(path.resolve()) for path in user_files],
+        },
+        "slot1": {
+            "requested_model": slot1_model_type,
+            "active_model": slot1_model_report["active_model"],
+            "report": slot1_model_report,
+            "model_artifact": dict(slot1_model_artifact),
+        },
+        "embeddings": {
+            "enabled": item_store is not None,
+            "scope": str(cfg.get("embeddings", {}).get("scope", "full_catalog")),
+            "catalog_item_count": int(len(embedding_catalog_df)),
+            "full_catalog_item_count": int(len(full_catalog_df)),
+            "metadata": embedding_metadata,
+        },
+    }

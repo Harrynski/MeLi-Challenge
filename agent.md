@@ -161,13 +161,37 @@ Saved JSON outputs per run:
 - `retrieval_metrics.json`
 - `slot1_model_report.json`
 - `slot1_horizon_report.json`
+- `models/slot1_model.joblib` for logistic runs
+- `models/slot1_model.cbm` for CatBoost runs
 
 The slot-1 model report records:
 
 - requested/active slot-1 model,
 - logistic or CatBoost training diagnostics when enabled (rows, positive rate, coefficients/importances, tuning details),
+- supervised model artifact metadata when a learned slot-1 path is active,
 - configured horizon metadata (`slot1_horizon_days`, `slot1_eval_end_date`, configured vs recommended horizon),
 - rolling horizon comparison details in the dedicated horizon report artifact.
+
+### Current local MLOps state
+
+The repo now has a thin local-first lifecycle wrapper on top of the pipeline:
+
+- `run_mlops.py` orchestrates tracked runs, validation, registration, promotion, and final reporting,
+- `src/mlops/` owns the manifest, registry, versioning, and promotion logic,
+- `orchestration/airflow/dags/recommender_lifecycle.py` exposes the same lifecycle as an optional Airflow DAG,
+- promotion is manual by default and updates `artifacts/mlops/active_deployment.json`,
+- promotion references the winning run's persisted Slot-1 model artifact instead of copying it into a second deployment folder,
+- embeddings remain shared cached artifacts while Slot-1 supervised models are per-run artifacts.
+
+The main lifecycle files to inspect first are:
+
+- `artifacts/runs/<RUN_ID>/run_manifest.json`
+- `artifacts/runs/<RUN_ID>/promotion_report.json`
+- `artifacts/mlops/run_registry.jsonl`
+- `artifacts/mlops/version_registry.jsonl`
+- `artifacts/mlops/active_deployment.json`
+
+The best quick-start doc for manual verification is `discussion/model_training_runbook.md`.
 
 ## 7) Tradeoffs and Defaults
 

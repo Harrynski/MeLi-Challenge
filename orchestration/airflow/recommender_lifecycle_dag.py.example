@@ -1,0 +1,56 @@
+"""
+Non-runtime Airflow DAG placeholder for the future recommender lifecycle.
+
+This file is intentionally kept as `.example` so the repo can show the DAG
+shape without introducing Airflow as a dependency in the interview branch.
+"""
+
+
+DEFAULT_TASK_SEQUENCE = [
+    "prepare_context",
+    "run_pipeline",
+    "validate_metrics",
+    "register_versions",
+    "promote_candidate",
+    "publish_report",
+]
+
+
+def build_recommender_lifecycle_dag_spec() -> dict:
+    return {
+        "dag_id": "recommender_lifecycle",
+        "schedule": "@daily",
+        "catchup": False,
+        "tasks": [
+            {
+                "task_id": "prepare_context",
+                "responsibility": "Resolve configs, directories, and execution metadata",
+            },
+            {
+                "task_id": "run_pipeline",
+                "responsibility": "Execute run_mlops.py run and emit run_id",
+            },
+            {
+                "task_id": "validate_metrics",
+                "responsibility": "Evaluate promotion gates and write promotion_report.json",
+            },
+            {
+                "task_id": "register_versions",
+                "responsibility": "Append run and version records to the local registries",
+            },
+            {
+                "task_id": "promote_candidate",
+                "responsibility": "Optionally update active_deployment.json after manual approval logic",
+            },
+            {
+                "task_id": "publish_report",
+                "responsibility": "Publish the outcome to logs or notifications",
+            },
+        ],
+    }
+
+
+if __name__ == "__main__":
+    from pprint import pprint
+
+    pprint(build_recommender_lifecycle_dag_spec())
