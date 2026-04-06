@@ -346,13 +346,13 @@ Supervised slot-1 rolling-validation summary with:
 
 - **Temporal split:** train `< 2025-02-01`, evaluate `2025-02-01` to `2025-03-01`.
 - **Rolling windows:** `rolling_windows` controls the horizon-specific label window `[cutoff_date, cutoff_date + label_horizon_days)`, defaulting to `28` days.
-- **Slot 1 temporal selection:** `slot1_validation` controls slot-1-specific temporal settings like selection metric, tie-break metric, and candidate-pool policy.
+- **Slot 1 temporal selection:** `slot1_validation` controls slot-1-specific temporal settings like selection metric, tie-break metric, stability penalty (`stability_lambda`), and candidate-pool policy.
 - **Legacy config compatibility:** the old `slot1_supervised` config key is still accepted as an alias while the repo finishes migrating to `rolling_windows`.
 - **Slot 1 final evaluation:** discovery still uses the full February 2025 holdout month, while slot-1 metrics use the configured shorter horizon window.
 - **Slot 1 threshold:** min `days_since_last_buy >= 3`, select if `p >= 0.55`, else fallback due+freq.
 - **Supervised slot-1 configs:** `configs/logistic.yaml` keeps the calibrated baseline, while `configs/catboost.yaml` uses `min_prob_threshold=0.0` so slot-1 selection follows the learned ranking directly.
-- **Supervised slot-1 training:** logistic and CatBoost final fits are trained only on monthly snapshots whose label windows end before `2025-02-01`.
-- **Supervised slot-1 tuning:** the shared rolling-window path compares `21`- and `28`-day horizons with forward-chaining temporal validation, selects params by historical `slot1_hit@1`, and still logs mean average precision for each parameter set.
+- **Supervised slot-1 training:** logistic and CatBoost final fits are trained only on pre-holdout snapshots whose label windows end before `2025-02-01`; snapshot cadence can be `monthly` or `biweekly`.
+- **Supervised slot-1 tuning:** the shared rolling-window path compares `21`- and `28`-day horizons with forward-chaining temporal validation, and selects params by stability-adjusted score (`mean(slot1_hit@1) - stability_lambda * std(slot1_hit@1)`), with mean AP as the final tie-breaker.
 - **Embeddings:** persisted item embeddings via either local `tfidf_svd` or an API-backed OpenAI-compatible endpoint (for example Gemini), train-only recency-weighted user embeddings, semantic top-`250` candidate expansion.
 - **Embedding scope:** `full_catalog` by default; `train_candidate_union` is available for free-tier/API experiments where embedding the entire catalog would be too expensive or slow.
 - **Slots 2-5 score:**

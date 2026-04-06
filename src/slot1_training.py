@@ -14,6 +14,11 @@ SLOT1_FEATURE_COLUMNS = [
     "support_strength",
     "recency_decay",
     "buy_days",
+    "gap_mean_days",
+    "gap_std_days",
+    "gap_cv",
+    "last_gap_days",
+    "last_gap_over_mu",
 ]
 SLOT1_TRAINING_TABLE_COLUMNS = [
     "user_id",

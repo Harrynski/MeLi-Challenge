@@ -222,6 +222,7 @@ def score_slot1_candidates(
     - cycle estimate: `mu_cycle_days`
     - timing: `days_since_last_buy`, `timing_fit`, `overdue_ratio`
     - support: `buy_days`, `support_strength`
+    - gap variability: `gap_mean_days`, `gap_std_days`, `gap_cv`, `last_gap_days`, `last_gap_over_mu`
     - final heuristic scores: `prob` and `due_freq_score`
     """
     params = Slot1Params(
@@ -244,6 +245,7 @@ def score_slot1_candidates(
     for item_id, grp in buys.groupby("item_id"):
         item_id = int(item_id)
         buy_dates = pd.to_datetime(grp["date"]).sort_values()
+        positive_gaps = _positive_gaps_days(buy_dates)
         last_buy = buy_dates.max()
         days_since = int((pd.to_datetime(ref_date) - last_buy).days)
         buy_days = int(buy_dates.dt.floor("D").nunique())
@@ -259,6 +261,20 @@ def score_slot1_candidates(
 
         # Mild recency decay to avoid surfacing very stale one-off items by default.
         recency_decay = float(np.exp(-days_since / 120.0))
+
+        # Gap variability signals are only considered reliable with at least 2 observed gaps.
+        if len(positive_gaps) > 1:
+            gap_mean_days = float(np.mean(positive_gaps))
+            gap_std_days = float(np.std(positive_gaps))
+            gap_cv = float(gap_std_days / max(gap_mean_days, 1e-6))
+            last_gap_days = float(positive_gaps[-1])
+            last_gap_over_mu = float(last_gap_days / max(mu, 1e-6))
+        else:
+            gap_mean_days = 0.0
+            gap_std_days = 0.0
+            gap_cv = 0.0
+            last_gap_days = 0.0
+            last_gap_over_mu = 0.0
 
         # A probability-like score (main ranking) and a deterministic fallback score.
         z = 2.0 * timing_fit + 0.9 * support_strength + 0.2 * recency_decay - 0.4
@@ -277,6 +293,11 @@ def score_slot1_candidates(
                 "timing_fit": timing_fit,
                 "support_strength": support_strength,
                 "recency_decay": recency_decay,
+                "gap_mean_days": gap_mean_days,
+                "gap_std_days": gap_std_days,
+                "gap_cv": gap_cv,
+                "last_gap_days": last_gap_days,
+                "last_gap_over_mu": last_gap_over_mu,
                 "prob": prob,
                 "due_freq_score": due_freq_score,
             }

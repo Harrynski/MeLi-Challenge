@@ -172,6 +172,13 @@ def _mean_or_none(values: list[float | None]) -> float | None:
     return float(np.mean(present))
 
 
+def _std_or_none(values: list[float | None]) -> float | None:
+    present = [float(value) for value in values if value is not None]
+    if not present:
+        return None
+    return float(np.std(present))
+
+
 def _train_model_for_params(train_df: pd.DataFrame, params: dict) -> tuple[Pipeline, pd.Series]:
     y_train = train_df["label"].astype(int)
     x_train = prepare_supervised_feature_frame(train_df, SLOT1_FEATURE_COLUMNS)
@@ -192,6 +199,7 @@ def _evaluate_param_set_on_temporal_folds(
     catalog_df: pd.DataFrame,
     cfg: dict,
     params: dict,
+    stability_lambda: float,
 ) -> dict:
     fold_metrics: list[dict] = []
 
@@ -273,11 +281,21 @@ def _evaluate_param_set_on_temporal_folds(
 
     mean_hit = _mean_or_none([metric["slot1_hit@1"] for metric in fold_metrics])
     mean_ap = _mean_or_none([metric["average_precision"] for metric in fold_metrics])
+    std_hit = _std_or_none([metric["slot1_hit@1"] for metric in fold_metrics])
+    stability_adjusted_score = (
+        (float(mean_hit) - float(stability_lambda) * float(std_hit))
+        if mean_hit is not None and std_hit is not None
+        else None
+    )
     return {
         "params": _params_for_report(params),
         "score": mean_hit,
         "selection_metric": "slot1_hit@1",
+        "mean_slot1_hit@1": mean_hit,
         "slot1_hit@1": mean_hit,
+        "std_slot1_hit@1": std_hit,
+        "stability_lambda": float(stability_lambda),
+        "stability_adjusted_score": stability_adjusted_score,
         "average_precision": mean_ap,
         "fold_metrics": fold_metrics,
     }
@@ -285,18 +303,28 @@ def _evaluate_param_set_on_temporal_folds(
 
 def _select_best_param_evaluation(evaluations: list[dict]) -> dict | None:
     best_evaluation: dict | None = None
+    best_adjusted = float("-inf")
     best_primary = float("-inf")
     best_secondary = float("-inf")
 
     for evaluation in evaluations:
-        primary = evaluation.get("slot1_hit@1")
+        adjusted = evaluation.get("stability_adjusted_score")
+        primary = evaluation.get("mean_slot1_hit@1", evaluation.get("slot1_hit@1"))
+        if adjusted is None or primary is None:
+            continue
+        adjusted_score = float(adjusted)
         if primary is None:
             continue
         secondary = evaluation.get("average_precision")
         secondary_score = float(secondary) if secondary is not None else float("-inf")
-        if (float(primary) > best_primary) or (
-            np.isclose(float(primary), best_primary) and secondary_score > best_secondary
+        if (adjusted_score > best_adjusted) or (
+            np.isclose(adjusted_score, best_adjusted) and float(primary) > best_primary
+        ) or (
+            np.isclose(adjusted_score, best_adjusted)
+            and np.isclose(float(primary), best_primary)
+            and secondary_score > best_secondary
         ):
+            best_adjusted = adjusted_score
             best_primary = float(primary)
             best_secondary = secondary_score
             best_evaluation = evaluation
@@ -313,6 +341,7 @@ def _evaluate_horizon(
     param_grid: list[dict],
     default_params: dict,
     tune_enabled: bool,
+    stability_lambda: float,
 ) -> dict:
     snapshots = build_slot1_rolling_snapshots(
         per_user=per_user,
@@ -339,6 +368,7 @@ def _evaluate_horizon(
             catalog_df=catalog_df,
             cfg=cfg,
             params=params,
+            stability_lambda=stability_lambda,
         )
         evaluations.append(evaluation)
 
@@ -350,12 +380,15 @@ def _evaluate_horizon(
             "reason": "no_successful_temporal_evaluations",
             "selection_metric": temporal_cfg["selection_metric"],
             "selection_tie_break_metric": temporal_cfg["tie_break_metric"],
+            "stability_lambda": float(stability_lambda),
             "snapshot_count": int(len(snapshots)),
             "snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
             "validation_fold_count": int(len(folds)),
             "cv_scores_by_params": evaluations,
             "selected_params": _params_for_report(default_params),
             "best_cv_score": None,
+            "best_slot1_hit_std": None,
+            "best_stability_adjusted_score": None,
             "best_average_precision": None,
             "fold_metrics": [],
             "training_snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
@@ -366,12 +399,15 @@ def _evaluate_horizon(
         "tuned": bool(tune_enabled),
         "selection_metric": temporal_cfg["selection_metric"],
         "selection_tie_break_metric": temporal_cfg["tie_break_metric"],
+        "stability_lambda": float(stability_lambda),
         "snapshot_count": int(len(snapshots)),
         "snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
         "validation_fold_count": int(len(folds)),
         "cv_scores_by_params": evaluations,
         "selected_params": best_evaluation["params"],
         "best_cv_score": best_evaluation["slot1_hit@1"],
+        "best_slot1_hit_std": best_evaluation.get("std_slot1_hit@1"),
+        "best_stability_adjusted_score": best_evaluation.get("stability_adjusted_score"),
         "best_average_precision": best_evaluation["average_precision"],
         "fold_metrics": best_evaluation["fold_metrics"],
         "training_snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
@@ -388,6 +424,7 @@ def _build_horizon_report(
     default_params = _default_logistic_params(model_cfg)
     param_grid = _build_tuning_grid(model_cfg)
     tune_enabled = bool(model_cfg.get("tune", False))
+    stability_lambda = float(temporal_cfg.get("stability_lambda", 0.0))
 
     horizons: list[dict] = []
     for horizon_days in temporal_cfg["horizon_grid_days"]:
@@ -400,21 +437,30 @@ def _build_horizon_report(
             param_grid=param_grid,
             default_params=default_params,
             tune_enabled=tune_enabled,
+            stability_lambda=stability_lambda,
         )
         horizons.append(horizon_result)
 
     recommended: dict | None = None
+    best_adjusted = float("-inf")
     best_primary = float("-inf")
     best_secondary = float("-inf")
     for horizon in horizons:
+        adjusted = horizon.get("best_stability_adjusted_score")
         primary = horizon.get("best_cv_score")
-        if primary is None:
+        if adjusted is None or primary is None:
             continue
+        adjusted_score = float(adjusted)
         secondary = horizon.get("best_average_precision")
         secondary_score = float(secondary) if secondary is not None else float("-inf")
-        if (float(primary) > best_primary) or (
-            np.isclose(float(primary), best_primary) and secondary_score > best_secondary
+        if (adjusted_score > best_adjusted) or (
+            np.isclose(adjusted_score, best_adjusted) and float(primary) > best_primary
+        ) or (
+            np.isclose(adjusted_score, best_adjusted)
+            and np.isclose(float(primary), best_primary)
+            and secondary_score > best_secondary
         ):
+            best_adjusted = adjusted_score
             best_primary = float(primary)
             best_secondary = secondary_score
             recommended = horizon
@@ -430,6 +476,7 @@ def _build_horizon_report(
         "recommended_horizon_days": recommended_horizon_days,
         "selection_metric": temporal_cfg["selection_metric"],
         "tie_break_metric": temporal_cfg["tie_break_metric"],
+        "stability_lambda": float(stability_lambda),
         "candidate_pool": temporal_cfg["candidate_pool"],
         "snapshot_cadence": temporal_cfg["snapshot_cadence"],
         "snapshot_start_date": temporal_cfg["snapshot_start_date"],
@@ -495,9 +542,12 @@ def train_slot1_logistic_model(
         "tuned": bool(model_cfg.get("tune", False)),
         "selection_metric": temporal_cfg["selection_metric"],
         "selection_tie_break_metric": temporal_cfg["tie_break_metric"],
+        "stability_lambda": float(temporal_cfg.get("stability_lambda", 0.0)),
         "reason": "using_default_params",
         "cv_scores_by_params": [],
         "best_cv_score": None,
+        "best_slot1_hit_std": None,
+        "best_stability_adjusted_score": None,
         "best_average_precision": None,
         "fold_metrics": [],
     }
@@ -510,9 +560,15 @@ def train_slot1_logistic_model(
                 "selection_tie_break_metric",
                 temporal_cfg["tie_break_metric"],
             ),
+            "stability_lambda": configured_horizon_report.get(
+                "stability_lambda",
+                float(temporal_cfg.get("stability_lambda", 0.0)),
+            ),
             "reason": configured_horizon_report.get("reason"),
             "cv_scores_by_params": configured_horizon_report.get("cv_scores_by_params", []),
             "best_cv_score": configured_horizon_report.get("best_cv_score"),
+            "best_slot1_hit_std": configured_horizon_report.get("best_slot1_hit_std"),
+            "best_stability_adjusted_score": configured_horizon_report.get("best_stability_adjusted_score"),
             "best_average_precision": configured_horizon_report.get("best_average_precision"),
             "fold_metrics": configured_horizon_report.get("fold_metrics", []),
         }

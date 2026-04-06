@@ -1,5 +1,15 @@
 from __future__ import annotations
 
+"""
+CatBoost training path for Slot-1 repurchase ranking.
+
+Design intent:
+- Reuse the same slot-1 candidate table built by heuristic features.
+- Train with rolling historical snapshots and forward-chaining validation.
+- Tune by temporal `slot1_hit@1` (tie-break: average precision).
+- Keep inference wiring consistent with logistic by rescoring candidate `prob`.
+"""
+
 from typing import Any
 
 import numpy as np
@@ -12,7 +22,7 @@ from src.rolling_windows import build_forward_chaining_folds
 from src.slot1 import score_slot1_candidates, select_slot1
 from src.slot1_logistic import score_slot1_candidates_with_model
 from src.slot1_temporal import build_slot1_rolling_snapshots, combine_snapshot_training_tables, resolve_slot1_temporal_cfg
-from src.slot1_training import prepare_supervised_feature_frame
+from src.slot1_training import SLOT1_FEATURE_COLUMNS, prepare_supervised_feature_frame
 
 try:
     from catboost import CatBoostClassifier
@@ -25,13 +35,7 @@ except ImportError as exc:  # pragma: no cover - optional dependency
 
 CATBOOST_AVAILABLE = CatBoostClassifier is not None
 CATBOOST_FEATURE_COLUMNS = [
-    "days_since_last_buy",
-    "mu_cycle_days",
-    "overdue_ratio",
-    "timing_fit",
-    "support_strength",
-    "recency_decay",
-    "buy_days",
+    *SLOT1_FEATURE_COLUMNS,
     "prob",
     "due_freq_score",
     "category_id",
@@ -40,6 +44,7 @@ CATBOOST_CAT_FEATURE_COLUMNS = ["category_id"]
 
 
 def _normalize_auto_class_weights(value: object) -> str | None:
+    """Normalize config values for CatBoost `auto_class_weights`."""
     if value is None:
         return None
     if isinstance(value, str) and value.lower() in {"none", "null"}:
@@ -48,20 +53,30 @@ def _normalize_auto_class_weights(value: object) -> str | None:
 
 
 def _cat_feature_indices(feature_columns: list[str], cat_feature_columns: list[str]) -> list[int]:
+    """Resolve categorical column names to positional indices expected by CatBoost."""
     return [feature_columns.index(column) for column in cat_feature_columns if column in feature_columns]
 
 
 def _safe_average_precision(y_true: pd.Series, probs: np.ndarray) -> float | None:
+    """Compute AP only when both classes are present; otherwise return None."""
     if pd.Series(y_true).nunique() < 2:
         return None
     return float(average_precision_score(y_true, probs))
 
 
 def _mean_or_none(values: list[float | None]) -> float | None:
+    """Mean over non-null values; preserve None when nothing is available."""
     present = [float(value) for value in values if value is not None]
     if not present:
         return None
     return float(np.mean(present))
+
+
+def _std_or_none(values: list[float | None]) -> float | None:
+    present = [float(value) for value in values if value is not None]
+    if not present:
+        return None
+    return float(np.std(present))
 
 
 def _build_model(
@@ -75,6 +90,7 @@ def _build_model(
     auto_class_weights: str | None = "Balanced",
     thread_count: int = 1,
 ) -> Any:
+    """Instantiate a deterministic CatBoost classifier for binary slot-1 labels."""
     if not CATBOOST_AVAILABLE:
         raise RuntimeError("catboost is not installed")
 
@@ -96,6 +112,7 @@ def _build_model(
 
 
 def _build_tuning_grid(model_cfg: dict) -> list[dict[str, Any]]:
+    """Build a Cartesian parameter grid from `slot1_catboost` config lists."""
     iterations_values = model_cfg.get("iterations_values", [150, 300])
     learning_rate_values = model_cfg.get("learning_rate_values", [0.03, 0.1])
     depth_values = model_cfg.get("depth_values", [4, 6])
@@ -143,6 +160,7 @@ def _build_tuning_grid(model_cfg: dict) -> list[dict[str, Any]]:
 
 
 def _default_catboost_params(thread_count: int, model_cfg: dict) -> dict[str, Any]:
+    """Fallback params used when tuning is disabled or yields no successful fold."""
     return {
         "iterations": int(model_cfg.get("default_iterations", 300)),
         "learning_rate": float(model_cfg.get("default_learning_rate", 0.05)),
@@ -155,6 +173,7 @@ def _default_catboost_params(thread_count: int, model_cfg: dict) -> dict[str, An
 
 
 def _params_for_report(params: dict[str, Any]) -> dict[str, Any]:
+    """Return a JSON-safe normalized param dictionary for artifacts."""
     return {
         "iterations": int(params["iterations"]),
         "learning_rate": float(params["learning_rate"]),
@@ -166,6 +185,7 @@ def _params_for_report(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _train_model_for_params(train_df: pd.DataFrame, params: dict[str, Any]) -> tuple[Any, pd.Series]:
+    """Train one CatBoost model for a provided training table and param set."""
     y_train = train_df["label"].astype(int)
     x_train = prepare_supervised_feature_frame(
         train_df,
@@ -192,7 +212,15 @@ def _evaluate_param_set_on_temporal_folds(
     catalog_df: pd.DataFrame,
     cfg: dict,
     params: dict[str, Any],
+    stability_lambda: float,
 ) -> dict[str, Any]:
+    """
+    Evaluate one hyperparameter set across forward-chaining folds.
+
+    Fold scoring combines:
+    - ranking quality of raw probabilities (average precision),
+    - real slot-1 decision quality after full inference path (`slot1_hit@1`).
+    """
     fold_metrics: list[dict[str, Any]] = []
 
     for fold in folds:
@@ -235,6 +263,7 @@ def _evaluate_param_set_on_temporal_folds(
             valid_probs = model.predict_proba(x_valid)[:, 1]
             valid_ap = _safe_average_precision(validation_df["label"].astype(int), valid_probs)
 
+        # Reuse the shared inference rescoring path so validation mirrors production behavior.
         model_bundle = {
             "enabled": True,
             "model": model,
@@ -277,11 +306,21 @@ def _evaluate_param_set_on_temporal_folds(
 
     mean_hit = _mean_or_none([metric["slot1_hit@1"] for metric in fold_metrics])
     mean_ap = _mean_or_none([metric["average_precision"] for metric in fold_metrics])
+    std_hit = _std_or_none([metric["slot1_hit@1"] for metric in fold_metrics])
+    stability_adjusted_score = (
+        (float(mean_hit) - float(stability_lambda) * float(std_hit))
+        if mean_hit is not None and std_hit is not None
+        else None
+    )
     return {
         "params": _params_for_report(params),
         "score": mean_hit,
         "selection_metric": "slot1_hit@1",
+        "mean_slot1_hit@1": mean_hit,
         "slot1_hit@1": mean_hit,
+        "std_slot1_hit@1": std_hit,
+        "stability_lambda": float(stability_lambda),
+        "stability_adjusted_score": stability_adjusted_score,
         "average_precision": mean_ap,
         "fold_metrics": fold_metrics,
     }
@@ -290,19 +329,28 @@ def _evaluate_param_set_on_temporal_folds(
 def _select_best_param_evaluation(
     evaluations: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
+    """Select params by adjusted stability score, mean hit, then average precision."""
     best_evaluation: dict[str, Any] | None = None
+    best_adjusted = float("-inf")
     best_primary = float("-inf")
     best_secondary = float("-inf")
 
     for evaluation in evaluations:
-        primary = evaluation.get("slot1_hit@1")
-        if primary is None:
+        adjusted = evaluation.get("stability_adjusted_score")
+        primary = evaluation.get("mean_slot1_hit@1", evaluation.get("slot1_hit@1"))
+        if adjusted is None or primary is None:
             continue
+        adjusted_score = float(adjusted)
         secondary = evaluation.get("average_precision")
         secondary_score = float(secondary) if secondary is not None else float("-inf")
-        if (float(primary) > best_primary) or (
-            np.isclose(float(primary), best_primary) and secondary_score > best_secondary
+        if (adjusted_score > best_adjusted) or (
+            np.isclose(adjusted_score, best_adjusted) and float(primary) > best_primary
+        ) or (
+            np.isclose(adjusted_score, best_adjusted)
+            and np.isclose(float(primary), best_primary)
+            and secondary_score > best_secondary
         ):
+            best_adjusted = adjusted_score
             best_primary = float(primary)
             best_secondary = secondary_score
             best_evaluation = evaluation
@@ -319,7 +367,9 @@ def _evaluate_horizon(
     param_grid: list[dict[str, Any]],
     default_params: dict[str, Any],
     tune_enabled: bool,
+    stability_lambda: float,
 ) -> dict[str, Any]:
+    """Run tuning/evaluation for one label horizon over temporal snapshots."""
     snapshots = build_slot1_rolling_snapshots(
         per_user=per_user,
         catalog_df=catalog_df,
@@ -346,6 +396,7 @@ def _evaluate_horizon(
             catalog_df=catalog_df,
             cfg=cfg,
             params=params,
+            stability_lambda=stability_lambda,
         )
         evaluations.append(evaluation)
 
@@ -357,12 +408,15 @@ def _evaluate_horizon(
             "reason": "no_successful_temporal_evaluations",
             "selection_metric": temporal_cfg["selection_metric"],
             "selection_tie_break_metric": temporal_cfg["tie_break_metric"],
+            "stability_lambda": float(stability_lambda),
             "snapshot_count": int(len(snapshots)),
             "snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
             "validation_fold_count": int(len(folds)),
             "cv_scores_by_params": evaluations,
             "selected_params": _params_for_report(default_params),
             "best_cv_score": None,
+            "best_slot1_hit_std": None,
+            "best_stability_adjusted_score": None,
             "best_average_precision": None,
             "fold_metrics": [],
             "training_snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
@@ -373,12 +427,15 @@ def _evaluate_horizon(
         "tuned": bool(tune_enabled),
         "selection_metric": temporal_cfg["selection_metric"],
         "selection_tie_break_metric": temporal_cfg["tie_break_metric"],
+        "stability_lambda": float(stability_lambda),
         "snapshot_count": int(len(snapshots)),
         "snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
         "validation_fold_count": int(len(folds)),
         "cv_scores_by_params": evaluations,
         "selected_params": best_evaluation["params"],
         "best_cv_score": best_evaluation["slot1_hit@1"],
+        "best_slot1_hit_std": best_evaluation.get("std_slot1_hit@1"),
+        "best_stability_adjusted_score": best_evaluation.get("stability_adjusted_score"),
         "best_average_precision": best_evaluation["average_precision"],
         "fold_metrics": best_evaluation["fold_metrics"],
         "training_snapshot_dates": [snapshot["cutoff_date"] for snapshot in snapshots],
@@ -392,10 +449,12 @@ def _build_horizon_report(
     temporal_cfg: dict[str, Any],
     model_cfg: dict[str, Any],
 ) -> dict[str, Any]:
+    """Compare horizon candidates (e.g., 21 vs 28 days) and recommend one."""
     thread_count = int(model_cfg.get("thread_count", 1))
     default_params = _default_catboost_params(thread_count=thread_count, model_cfg=model_cfg)
     param_grid = _build_tuning_grid(model_cfg)
     tune_enabled = bool(model_cfg.get("tune", False))
+    stability_lambda = float(temporal_cfg.get("stability_lambda", 0.0))
 
     horizons: list[dict[str, Any]] = []
     for horizon_days in temporal_cfg["horizon_grid_days"]:
@@ -408,21 +467,30 @@ def _build_horizon_report(
             param_grid=param_grid,
             default_params=default_params,
             tune_enabled=tune_enabled,
+            stability_lambda=stability_lambda,
         )
         horizons.append(horizon_result)
 
     recommended: dict[str, Any] | None = None
+    best_adjusted = float("-inf")
     best_primary = float("-inf")
     best_secondary = float("-inf")
     for horizon in horizons:
+        adjusted = horizon.get("best_stability_adjusted_score")
         primary = horizon.get("best_cv_score")
-        if primary is None:
+        if adjusted is None or primary is None:
             continue
+        adjusted_score = float(adjusted)
         secondary = horizon.get("best_average_precision")
         secondary_score = float(secondary) if secondary is not None else float("-inf")
-        if (float(primary) > best_primary) or (
-            np.isclose(float(primary), best_primary) and secondary_score > best_secondary
+        if (adjusted_score > best_adjusted) or (
+            np.isclose(adjusted_score, best_adjusted) and float(primary) > best_primary
+        ) or (
+            np.isclose(adjusted_score, best_adjusted)
+            and np.isclose(float(primary), best_primary)
+            and secondary_score > best_secondary
         ):
+            best_adjusted = adjusted_score
             best_primary = float(primary)
             best_secondary = secondary_score
             recommended = horizon
@@ -438,6 +506,7 @@ def _build_horizon_report(
         "recommended_horizon_days": recommended_horizon_days,
         "selection_metric": temporal_cfg["selection_metric"],
         "tie_break_metric": temporal_cfg["tie_break_metric"],
+        "stability_lambda": float(stability_lambda),
         "candidate_pool": temporal_cfg["candidate_pool"],
         "snapshot_cadence": temporal_cfg["snapshot_cadence"],
         "snapshot_start_date": temporal_cfg["snapshot_start_date"],
@@ -458,6 +527,14 @@ def train_slot1_catboost_model(
     catalog_df: pd.DataFrame,
     cfg: dict,
 ) -> dict[str, Any]:
+    """
+    Train the slot-1 CatBoost model and return a rich model bundle.
+
+    Notes:
+    - Training uses only snapshots whose label windows end before final holdout.
+    - Horizon tuning is reported separately; final fit uses configured horizon.
+    - Returned payload is artifact-friendly and consumed by the main pipeline.
+    """
     del stats
 
     if not CATBOOST_AVAILABLE:
@@ -511,9 +588,12 @@ def train_slot1_catboost_model(
         "tuned": bool(model_cfg.get("tune", False)),
         "selection_metric": temporal_cfg["selection_metric"],
         "selection_tie_break_metric": temporal_cfg["tie_break_metric"],
+        "stability_lambda": float(temporal_cfg.get("stability_lambda", 0.0)),
         "reason": "using_default_params",
         "cv_scores_by_params": [],
         "best_cv_score": None,
+        "best_slot1_hit_std": None,
+        "best_stability_adjusted_score": None,
         "best_average_precision": None,
         "fold_metrics": [],
     }
@@ -527,13 +607,20 @@ def train_slot1_catboost_model(
                     "selection_tie_break_metric",
                     temporal_cfg["tie_break_metric"],
                 ),
+            "stability_lambda": configured_horizon_report.get(
+                "stability_lambda",
+                float(temporal_cfg.get("stability_lambda", 0.0)),
+            ),
             "reason": configured_horizon_report.get("reason"),
             "cv_scores_by_params": configured_horizon_report.get("cv_scores_by_params", []),
             "best_cv_score": configured_horizon_report.get("best_cv_score"),
+            "best_slot1_hit_std": configured_horizon_report.get("best_slot1_hit_std"),
+            "best_stability_adjusted_score": configured_horizon_report.get("best_stability_adjusted_score"),
             "best_average_precision": configured_horizon_report.get("best_average_precision"),
             "fold_metrics": configured_horizon_report.get("fold_metrics", []),
         }
 
+    # Final fit is intentionally restricted to pre-holdout snapshots for leakage safety.
     final_training_snapshots = build_slot1_rolling_snapshots(
         per_user=per_user,
         catalog_df=catalog_df,

@@ -8,6 +8,7 @@ from src.eval import split_train_eval
 
 
 SUPPORTED_ROLLING_WINDOW_HORIZONS = (21, 28, 30)
+SUPPORTED_SNAPSHOT_CADENCES = ("monthly", "biweekly")
 
 
 def _raw_rolling_windows_cfg(cfg: dict) -> dict:
@@ -90,8 +91,11 @@ def resolve_rolling_windows_cfg(
     configured_label_end_ts = final_cutoff_ts + pd.Timedelta(days=label_horizon_days)
 
     snapshot_cadence = str(raw_cfg.get("snapshot_cadence", "monthly")).strip().lower()
-    if snapshot_cadence != "monthly":
-        raise ValueError("rolling_windows.snapshot_cadence must be 'monthly'")
+    if snapshot_cadence not in SUPPORTED_SNAPSHOT_CADENCES:
+        raise ValueError(
+            "rolling_windows.snapshot_cadence must be one of "
+            f"{list(SUPPORTED_SNAPSHOT_CADENCES)}"
+        )
 
     if configured_label_end_ts > final_eval_end_ts:
         raise ValueError(
@@ -136,6 +140,21 @@ def monthly_snapshot_cutoffs(
     ]
 
 
+def biweekly_snapshot_cutoffs(
+    snapshot_start_ts: pd.Timestamp,
+    final_cutoff_ts: pd.Timestamp,
+    horizon_days: int,
+) -> list[pd.Timestamp]:
+    cutoff_dates: list[pd.Timestamp] = []
+    current = pd.Timestamp(snapshot_start_ts).normalize()
+    max_cutoff = pd.Timestamp(final_cutoff_ts).normalize() - pd.Timedelta(days=1)
+    while current <= max_cutoff:
+        if current + pd.Timedelta(days=horizon_days) <= pd.Timestamp(final_cutoff_ts).normalize():
+            cutoff_dates.append(current)
+        current = current + pd.Timedelta(days=14)
+    return cutoff_dates
+
+
 def build_rolling_window_snapshots(
     per_user: dict[str, dict],
     cfg: dict,
@@ -147,11 +166,18 @@ def build_rolling_window_snapshots(
     normalized_horizon_days = _normalize_horizon_days(horizon_days)
 
     snapshots: list[dict[str, Any]] = []
-    cutoff_dates = monthly_snapshot_cutoffs(
-        snapshot_start_ts=rolling_cfg["snapshot_start_ts"],
-        final_cutoff_ts=rolling_cfg["final_cutoff_ts"],
-        horizon_days=normalized_horizon_days,
-    )
+    if rolling_cfg["snapshot_cadence"] == "monthly":
+        cutoff_dates = monthly_snapshot_cutoffs(
+            snapshot_start_ts=rolling_cfg["snapshot_start_ts"],
+            final_cutoff_ts=rolling_cfg["final_cutoff_ts"],
+            horizon_days=normalized_horizon_days,
+        )
+    else:
+        cutoff_dates = biweekly_snapshot_cutoffs(
+            snapshot_start_ts=rolling_cfg["snapshot_start_ts"],
+            final_cutoff_ts=rolling_cfg["final_cutoff_ts"],
+            horizon_days=normalized_horizon_days,
+        )
     for cutoff_ts in cutoff_dates:
         label_end_ts = cutoff_ts + pd.Timedelta(days=normalized_horizon_days)
         cutoff_date = _date_str(cutoff_ts)

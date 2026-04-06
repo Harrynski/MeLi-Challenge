@@ -257,7 +257,12 @@ def _persist_slot1_model_artifact(model_bundle: dict | None, run_dir: Path) -> d
     return artifact
 
 
-def run(cfg_path: str, slot1_model_override: str | None = None, run_id: str | None = None) -> dict:
+def run(
+    cfg_path: str,
+    slot1_model_override: str | None = None,
+    run_id: str | None = None,
+    verbose: bool = False,
+) -> dict:
     """
     Run the full offline pipeline and write artifacts under `artifacts/`.
 
@@ -266,29 +271,44 @@ def run(cfg_path: str, slot1_model_override: str | None = None, run_id: str | No
     - `metrics.json`: macro + per-user slot1/discovery metrics
     - `retrieval_metrics.json`: candidate pool diagnostics
     - Slot-1 model reports (when supervised paths are enabled)
+
+    When `verbose=True`, prints timestamped progress logs to stdout.
     """
+    def vlog(message: str) -> None:
+        if not verbose:
+            return
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        print(f"[{ts} UTC] {message}", flush=True)
+
+    vlog(f"Starting pipeline run with config: {Path(cfg_path).resolve()}")
     cfg = _load_cfg(cfg_path)
     if slot1_model_override:
         cfg.setdefault("slot1", {})
         cfg["slot1"] = dict(cfg["slot1"])
         cfg["slot1"]["model"] = str(slot1_model_override).strip().lower()
+        vlog(f"Applied slot1 model override: {cfg['slot1']['model']}")
 
     # Resolve paths and create a unique run directory.
     data_dir = Path(cfg.get("paths", {}).get("data_dir", "data"))
     artifacts_dir = Path(cfg.get("paths", {}).get("artifacts_dir", "artifacts"))
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     run_artifacts_dir, run_id = _make_run_artifacts_dir(artifacts_dir, requested_run_id=run_id)
+    vlog(f"Run id: {run_id}")
+    vlog(f"Artifacts directory: {run_artifacts_dir.resolve()}")
 
     catalog_path = data_dir / cfg.get("paths", {}).get("catalog_file", "MLA_150K_2025.json")
     user_glob = cfg.get("paths", {}).get("user_glob", "user*_activity.json")
 
     # Prepare shared catalog features.
+    vlog(f"Loading catalog: {catalog_path.resolve()}")
     raw_catalog = load_catalog_ndjson(str(catalog_path))
     full_catalog_df = prepare_catalog_features(raw_catalog)
+    vlog(f"Prepared catalog features for {len(full_catalog_df)} items")
 
     user_files = sorted(data_dir.glob(user_glob))
     if not user_files:
         raise ValueError(f"No user files found with pattern {user_glob} in {data_dir}")
+    vlog(f"Found {len(user_files)} user activity files with pattern '{user_glob}'")
 
     # Temporal split boundaries. All training must use dates strictly before cutoff.
     cutoff = cfg.get("split", {}).get("cutoff_date", "2025-02-01")
@@ -299,13 +319,20 @@ def run(cfg_path: str, slot1_model_override: str | None = None, run_id: str | No
         final_eval_end=eval_end,
     )
     slot1_eval_end = rolling_windows_cfg["configured_label_end_date"]
+    vlog(
+        "Resolved temporal windows: "
+        f"cutoff={cutoff}, eval_end={eval_end}, "
+        f"slot1_horizon_days={rolling_windows_cfg['label_horizon_days']}, "
+        f"slot1_eval_end={slot1_eval_end}, cadence={rolling_windows_cfg['snapshot_cadence']}"
+    )
 
     # Load user events and build train/eval slices for each user.
     per_user: dict[str, dict] = {}
     train_events_by_user: dict[str, pd.DataFrame] = {}
 
-    for user_file in user_files:
+    for idx, user_file in enumerate(user_files, start=1):
         user_id = user_file.stem.split("_")[0]
+        vlog(f"[{idx}/{len(user_files)}] Loading user events for {user_id}")
         events = load_user_events(str(user_file), user_id=user_id)
         train_df, eval_df = split_train_eval(events, cutoff=cutoff, eval_end=eval_end)
         _, slot1_eval_df = split_train_eval(events, cutoff=cutoff, eval_end=slot1_eval_end)
@@ -324,15 +351,28 @@ def run(cfg_path: str, slot1_model_override: str | None = None, run_id: str | No
         cutoff=cutoff,
         cfg=cfg,
     )
+    vlog(
+        "Resolved embedding scope catalog size: "
+        f"{len(embedding_catalog_df)} items (full catalog: {len(full_catalog_df)})"
+    )
+    vlog("Ensuring item embeddings are available")
     item_store = ensure_item_embeddings(embedding_catalog_df, artifacts_dir=artifacts_dir, cfg=cfg)
+    if item_store is None:
+        vlog("Embeddings disabled for this run")
+    else:
+        provider = str(cfg.get("embeddings", {}).get("provider", "unknown"))
+        vlog(f"Embeddings ready (provider: {provider})")
 
     # Slot 1: compute shared stats once, then optionally train a supervised rescoring model.
+    vlog("Building slot-1 statistics")
     slot1_stats = build_slot1_stats(train_events_by_user, full_catalog_df)
     slot1_model_type = str(cfg.get("slot1", {}).get("model", "heuristic")).strip().lower()
     if slot1_model_type not in {"heuristic", "logistic", "catboost"}:
         raise ValueError(f"Unsupported slot1.model '{slot1_model_type}'")
+    vlog(f"Slot-1 model mode: {slot1_model_type}")
     slot1_model_bundle: dict | None = None
     if slot1_model_type == "logistic":
+        vlog("Training logistic slot-1 model")
         slot1_model_bundle = train_slot1_logistic_model(
             per_user=per_user,
             cutoff=cutoff,
@@ -341,6 +381,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None, run_id: str | No
             cfg=cfg,
         )
     elif slot1_model_type == "catboost":
+        vlog("Training CatBoost slot-1 model")
         slot1_model_bundle = train_slot1_catboost_model(
             per_user=per_user,
             cutoff=cutoff,
@@ -353,8 +394,18 @@ def run(cfg_path: str, slot1_model_override: str | None = None, run_id: str | No
                 "slot1.model=catboost requires the 'catboost' package. "
                 "Install the updated requirements and rerun the pipeline."
             )
+    if slot1_model_bundle and slot1_model_bundle.get("enabled", False):
+        vlog(
+            "Slot-1 supervised model enabled: "
+            f"{slot1_model_bundle.get('model_name')} "
+            f"(training_rows={slot1_model_bundle.get('training_rows')})"
+        )
+    else:
+        vlog("Slot-1 heuristic mode active (no supervised model artifact)")
 
     slot1_model_artifact = _persist_slot1_model_artifact(slot1_model_bundle, run_artifacts_dir)
+    if slot1_model_artifact.get("created"):
+        vlog(f"Persisted slot-1 model artifact: {slot1_model_artifact.get('path')}")
 
     # Emit a model report even when falling back to heuristic (for reproducibility).
     slot1_model_report = {
@@ -417,7 +468,9 @@ def run(cfg_path: str, slot1_model_override: str | None = None, run_id: str | No
     metric_rows = []
     retrieval_rows = []
 
-    for user_id, data in per_user.items():
+    vlog(f"Generating recommendations for {len(per_user)} users")
+    for idx, (user_id, data) in enumerate(per_user.items(), start=1):
+        vlog(f"[{idx}/{len(per_user)}] Scoring user {user_id}")
         # For each user:
         # - pick Slot 1 repurchase item,
         # - retrieve/score/rerank discovery candidates for Slots 2-5,
@@ -566,6 +619,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None, run_id: str | No
             **retrieval_metrics,
         })
 
+    vlog("Writing recommendations and metrics artifacts")
     _write_json_outputs(
         base_dir=artifacts_dir,
         run_dir=run_artifacts_dir,
@@ -598,6 +652,12 @@ def run(cfg_path: str, slot1_model_override: str | None = None, run_id: str | No
     )
 
     embedding_metadata = dict(item_store.metadata) if item_store is not None else None
+    vlog(
+        "Run complete: "
+        f"slot1_hit@1={metrics_payload.get('macro', {}).get('slot1_hit@1')}, "
+        f"hit@4={metrics_payload.get('macro', {}).get('hit@4')}, "
+        f"run_dir={run_artifacts_dir.resolve()}"
+    )
     return {
         "run_id": run_id,
         "artifacts_dir": str(artifacts_dir.resolve()),

@@ -63,9 +63,14 @@ def main() -> None:
         default=None,
         help="Optional override for slot1.model from the config file",
     )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print timestamped progress logs while the pipeline runs",
+    )
     args = parser.parse_args()
 
-    run(args.config, slot1_model_override=args.slot1_model)
+    run(args.config, slot1_model_override=args.slot1_model, verbose=bool(args.verbose))
 
 
 if __name__ == "__main__":

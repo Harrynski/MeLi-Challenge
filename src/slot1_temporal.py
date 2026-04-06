@@ -60,12 +60,16 @@ def resolve_slot1_temporal_cfg(
         _ALLOWED_TIE_BREAK_METRICS,
         "average_precision",
     )
+    stability_lambda = float(raw_cfg.get("stability_lambda", 0.0))
+    if stability_lambda < 0:
+        raise ValueError("slot1_validation.stability_lambda must be >= 0")
 
     return {
         **rolling_cfg,
         "candidate_pool": candidate_pool,
         "selection_metric": selection_metric,
         "tie_break_metric": tie_break_metric,
+        "stability_lambda": stability_lambda,
         "slot1_eval_end_date": rolling_cfg["configured_label_end_date"],
     }
 

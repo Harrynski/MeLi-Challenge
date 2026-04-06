@@ -18,12 +18,13 @@ rolling_windows:
   horizon_grid_days: [21, 28]
   snapshot_start_date: "2024-06-01"
   validation_start_date: "2024-09-01"
-  snapshot_cadence: monthly
+  snapshot_cadence: biweekly
 
 slot1_validation:
   candidate_pool: repeat_only
   selection_metric: slot1_hit@1
   tie_break_metric: average_precision
+  stability_lambda: 0.2
 
 slot1_catboost:
   tune: true
