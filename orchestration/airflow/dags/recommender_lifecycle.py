@@ -64,12 +64,14 @@ dag = None
 try:  # pragma: no cover - exercised only when Airflow is installed locally
     from airflow.decorators import dag as airflow_dag
     from airflow.decorators import task
+    import pendulum
 
     AIRFLOW_AVAILABLE = True
 
     @airflow_dag(
         dag_id=DAG_ID,
         schedule="@daily",
+        start_date=pendulum.datetime(2025, 1, 1, tz="UTC"),
         catchup=False,
         params=DAG_PARAMS,
         tags=["mlops", "recommender"],
