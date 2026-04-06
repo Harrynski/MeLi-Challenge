@@ -1,6 +1,6 @@
 # Improved Local Embeddings Handoff
 
-Historical note on April 5, 2026: this handoff captures the repo state before the full-fidelity scoped-embeddings fix and the latest Gemini reruns. `configs/gemini_free_small.yaml` is no longer only a plumbing check; the April 5, 2026 benchmark made it the best current discovery configuration. Use [gemini_free_small.md](/Users/nicnash/Repos/MeLi%20Challenge/gemini_free_small.md) for the current Gemini-specific guidance and metric comparison.
+Historical note on April 5, 2026: this handoff captures the repo state before the full-fidelity scoped-embeddings fix and the latest Gemini reruns. `configs/gemini_free_small.yaml` is no longer only a plumbing check; the April 5, 2026 benchmark made it the best current discovery configuration. Use [discussion/05_gemini_free_small.md](/Users/nicnash/Repos/MeLi%20Challenge/discussion/05_gemini_free_small.md) for the current Gemini-specific guidance and metric comparison.
 
 ## Summary
 
@@ -141,7 +141,7 @@ In [README.md](/Users/nicnash/Repos/MeLi%20Challenge/README.md):
 - explain that it avoids API quotas and is the preferred reproducible benchmark path,
 - keep Gemini/API configs documented as optional comparison paths rather than the main recommendation.
 
-In the new handoff doc `improved_local_embeddings.md`:
+In the handoff doc `discussion/09_improved_local_embeddings.md`:
 - summarize why API embeddings were deprioritized,
 - state that `gemini_free_small` was only a plumbing test,
 - state that local dense embeddings are now the main path to evaluate retrieval quality improvements for slots 2-5.

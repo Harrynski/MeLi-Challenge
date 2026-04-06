@@ -191,7 +191,7 @@ The main lifecycle files to inspect first are:
 - `artifacts/mlops/version_registry.jsonl`
 - `artifacts/mlops/active_deployment.json`
 
-The best quick-start doc for manual verification is `discussion/model_training_runbook.md`.
+The best quick-start doc for manual verification is `discussion/08_model_training_runbook.md`.
 
 ## 7) Tradeoffs and Defaults
 

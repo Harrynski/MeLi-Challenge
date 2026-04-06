@@ -6,6 +6,8 @@ This repository contains a reproducible Python pipeline to build a personalized 
 - **Slots 2-5:** discovery recommendations using heuristic retrieval + semantic embedding expansion + weighted scoring + MMR diversification.
 - **Offline evaluation:** temporal split with metrics for slot 1 and slots 2-5.
 
+For an end-to-end setup and operations guide, see [USER_GUIDE.md](USER_GUIDE.md).
+
 ## One-Page Modeling Summary
 
 We use an asymmetric two-part recommender because slot goals are different:
@@ -21,9 +23,9 @@ Why this is the final choice for this dataset:
 
 Detailed rationale and option-by-option review:
 
-- `modeling_design.md` (final modeling review and decision)
-- `agent.md` (modeling rationale notes)
-- `metrics_and_evals.md` (evaluation framework and metrics)
+- `discussion/01_modeling_design.md` (final modeling review and decision)
+- `AGENTS.md` (modeling rationale notes)
+- `discussion/03_metrics_and_evals.md` (evaluation framework and metrics)
 
 ## Project Structure
 
@@ -47,7 +49,7 @@ Detailed rationale and option-by-option review:
 - `src/pipeline.py` - end-to-end orchestration.
 - `src/mlops/` - manifests, registries, promotion checks, and Airflow-ready task functions.
 - `orchestration/airflow/` - optional Airflow DAG layout and contracts.
-- `discussion/model_training_runbook.md` - step-by-step supervised model training and lifecycle verification guide.
+- `discussion/08_model_training_runbook.md` - step-by-step supervised model training and lifecycle verification guide.
 - `tests/` - unit and integration tests.
 - `artifacts/` - generated outputs.
 
@@ -159,9 +161,9 @@ pip install -r requirements-airflow.txt
 
 Useful docs:
 
-- [discussion/mlops_local.md](/Users/nicnash/Repos/MeLi%20Challenge/discussion/mlops_local.md)
-- [discussion/cloud_agnostic_mlops.md](/Users/nicnash/Repos/MeLi%20Challenge/discussion/cloud_agnostic_mlops.md)
-- [discussion/model_training_runbook.md](/Users/nicnash/Repos/MeLi%20Challenge/discussion/model_training_runbook.md)
+- [discussion/06_mlops_local.md](/Users/nicnash/Repos/MeLi%20Challenge/discussion/06_mlops_local.md)
+- [discussion/07_cloud_agnostic_mlops.md](/Users/nicnash/Repos/MeLi%20Challenge/discussion/07_cloud_agnostic_mlops.md)
+- [discussion/08_model_training_runbook.md](/Users/nicnash/Repos/MeLi%20Challenge/discussion/08_model_training_runbook.md)
 
 For an offline-only dense embedding comparison path, use the local dense embedding config:
 
@@ -212,7 +214,7 @@ Fresh scoped Gemini benchmark on April 5, 2026 (`20260405T131059Z`):
 - macro metrics reached `hit@4=0.6`, `recall@4=0.0417`, `ndcg@4=0.1265`, `candidate_recall=0.2682`,
 - this is now the best current discovery rerun in the repo.
 
-For a deeper explanation of how this config works and why it currently beats the TF-IDF baseline, see [gemini_free_small.md](/Users/nicnash/Repos/MeLi%20Challenge/gemini_free_small.md).
+For a deeper explanation of how this config works and why it currently beats the TF-IDF baseline, see [discussion/05_gemini_free_small.md](/Users/nicnash/Repos/MeLi%20Challenge/discussion/05_gemini_free_small.md).
 
 Equivalent config block:
 

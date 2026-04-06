@@ -17,7 +17,7 @@ This document started as a forward-looking design brief. Parts of it are now his
   - `slot1_validation` for slot-1-specific selection/tie-break settings,
   - legacy `slot1_supervised` is still accepted as a fallback alias for backward compatibility.
 - The final offline holdout is still the February 2025 window (`train < 2025-02-01`, `eval in [2025-02-01, 2025-03-01)`), and supervised training snapshots must have label windows that end before `2025-02-01`.
-- The best handoff files today are `README.md`, `agent.md`, `src/rolling_windows.py`, `src/slot1_temporal.py`, `src/slot1_training.py`, `src/slot1_logistic.py`, `src/slot1_catboost.py`, `tests/test_slot1.py`, and `tests/test_pipeline_integration.py`.
+- The best handoff files today are `README.md`, `AGENTS.md`, `src/rolling_windows.py`, `src/slot1_temporal.py`, `src/slot1_training.py`, `src/slot1_logistic.py`, `src/slot1_catboost.py`, `tests/test_slot1.py`, and `tests/test_pipeline_integration.py`.
 
 Current follow-up opportunities, if a future agent is continuing from here:
 
@@ -27,7 +27,7 @@ Current follow-up opportunities, if a future agent is continuing from here:
 - extend the same disciplined temporal protocol to discovery rerankers only after candidate recall and feature tables are stable.
 - for API-backed discovery embeddings, note that the repo now supports `embeddings.scope: train_candidate_union`, `scope_max_items`, and resumable batch checkpoints for partial progress recovery.
 
-If this design brief conflicts with the current code, the current code plus `README.md` and `agent.md` should be treated as the latest truth.
+If this design brief conflicts with the current code, the current code plus `README.md` and `AGENTS.md` should be treated as the latest truth.
 
 ## 1. Purpose of this document
 
@@ -42,9 +42,9 @@ This document exists to guide a careful transition from the current deterministi
 This document should be read together with:
 
 - `README.md` for the current project structure and CLI expectations.
-- `modeling_design.md` for the original non-ML design rationale.
-- `agent.md` for modeling tradeoffs and prior reasoning.
-- `metrics_and_evals.md` for the evaluation contract that must be preserved.
+- `discussion/01_modeling_design.md` for the original non-ML design rationale.
+- `AGENTS.md` for modeling tradeoffs and prior reasoning.
+- `discussion/03_metrics_and_evals.md` for the evaluation contract that must be preserved.
 - `src/pipeline.py`, `src/slot1.py`, `src/discovery.py`, `src/io_utils.py`, and `src/eval.py` for concrete integration points.
 
 Important note: some prose in the older docs describes the earlier slot-1 scoring idea as "overdue + frequency". The current code in `src/slot1.py` has already evolved beyond that. The implementation agent must treat the current code as the latest truth.
@@ -99,7 +99,7 @@ The evaluation contract must remain stable unless there is a deliberate decision
   - `ndcg@4`
   - `ild@4`
 
-This contract is implemented in `src/eval.py` and described in `metrics_and_evals.md`.
+This contract is implemented in `src/eval.py` and described in `discussion/03_metrics_and_evals.md`.
 
 ## 3. Lessons from the non-ML approach that must not be forgotten
 

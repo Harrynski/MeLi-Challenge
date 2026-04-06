@@ -4,7 +4,7 @@
 
 This document captures the original modeling review that led to the current heuristic-first architecture. Some parts are now historical.
 
-For the latest repo state, future agents should also read `README.md`, `agent.md`, and `ml_model_design.md`. In particular:
+For the latest repo state, future agents should also read `README.md`, `AGENTS.md`, and `discussion/02_ml_model_design.md`. In particular:
 
 - `src/rolling_windows.py` now contains the shared rolling-window and forward-chaining logic for supervised training.
 - `src/slot1_temporal.py` and `src/slot1_training.py` now contain the slot-1-specific temporal and training-table helpers.
