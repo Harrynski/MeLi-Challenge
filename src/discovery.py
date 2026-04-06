@@ -24,6 +24,11 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 from src.embeddings import ItemEmbeddingStore, UserEmbeddingProfile, candidate_embedding_features
+from src.discovery_weights import (
+    DiscoveryWeightProfile,
+    SEMANTIC_FEATURE_WEIGHT_KEYS,
+    legacy_runtime_discovery_weight_profile,
+)
 
 
 def _normalize_title(text: str) -> str:
@@ -250,6 +255,7 @@ def score_discovery_candidates(
     cfg: dict,
     item_store: ItemEmbeddingStore | None = None,
     embedding_profile: UserEmbeddingProfile | None = None,
+    weight_profile: DiscoveryWeightProfile | None = None,
 ) -> pd.DataFrame:
     """
     Compute discovery component scores and a weighted final score.
@@ -262,6 +268,7 @@ def score_discovery_candidates(
     - F: freshness (downweight recently seen/bought items/categories)
     """
     del user_train_df, catalog_df  # interface symmetry for future expansions
+    active_profile = weight_profile or legacy_runtime_discovery_weight_profile(cfg)
 
     if candidates_df.empty:
         return candidates_df.assign(B=[], C=[], P=[], Q=[], F=[], score=[])
@@ -320,15 +327,22 @@ def score_discovery_candidates(
         ]:
             scored[col] = 0.0
 
-    scored["semantic_content"] = (
-        0.28 * scored["sim_user_embedding"].fillna(0.0)
-        + 0.20 * scored["sim_buy_embedding"].fillna(0.0)
-        + 0.10 * scored["sim_view_embedding"].fillna(0.0)
-        + 0.18 * scored["sim_recent_buys_max"].fillna(0.0)
-        + 0.12 * scored["sim_recent_views_max"].fillna(0.0)
-        + 0.07 * scored["sim_recent_interactions_mean"].fillna(0.0)
-        + 0.05 * scored.get("semantic_similarity", 0.0)
-    ).clip(0.0, 1.0)
+    if "semantic_similarity" not in scored.columns:
+        scored["semantic_similarity"] = 0.0
+    semantic_signals = {
+        "sim_user_embedding": scored["sim_user_embedding"].fillna(0.0),
+        "sim_buy_embedding": scored["sim_buy_embedding"].fillna(0.0),
+        "sim_view_embedding": scored["sim_view_embedding"].fillna(0.0),
+        "sim_recent_buys_max": scored["sim_recent_buys_max"].fillna(0.0),
+        "sim_recent_views_max": scored["sim_recent_views_max"].fillna(0.0),
+        "sim_recent_interactions_mean": scored["sim_recent_interactions_mean"].fillna(0.0),
+        "semantic_similarity": scored["semantic_similarity"].fillna(0.0),
+    }
+    semantic_content = np.zeros(len(scored), dtype=np.float64)
+    for signal_name in SEMANTIC_FEATURE_WEIGHT_KEYS:
+        signal_weight = float(active_profile.semantic_feature_weights.get(signal_name, 0.0))
+        semantic_content += signal_weight * semantic_signals[signal_name].to_numpy(dtype=np.float64)
+    scored["semantic_content"] = np.clip(semantic_content, 0.0, 1.0)
 
     # Blend lexical and semantic content. If semantic inputs are unavailable, blend weight becomes 0.
     semantic_enabled = (
@@ -340,7 +354,7 @@ def score_discovery_candidates(
             or embedding_profile.view_embedding is not None
         )
     )
-    semantic_blend = float(cfg.get("embeddings", {}).get("content_blend_weight", 0.45)) if semantic_enabled else 0.0
+    semantic_blend = float(active_profile.content_blend_weight) if semantic_enabled else 0.0
     semantic_blend = min(max(semantic_blend, 0.0), 1.0)
     scored["C"] = ((1.0 - semantic_blend) * lexical_content + semantic_blend * scored["semantic_content"]).clip(0.0, 1.0)
 
@@ -362,13 +376,13 @@ def score_discovery_candidates(
     scored["F"] = scored.apply(freshness, axis=1).clip(0.0, 1.0)
 
     # Final weighted score used for ranking before MMR reranking.
-    w = cfg.get("discovery", {})
+    component_weights = active_profile.component_weights
     scored["score"] = (
-        float(w.get("w_behavior", 0.40)) * scored["B"]
-        + float(w.get("w_content", 0.25)) * scored["C"]
-        + float(w.get("w_price", 0.15)) * scored["P"]
-        + float(w.get("w_quality", 0.15)) * scored["Q"]
-        + float(w.get("w_freshness", 0.05)) * scored["F"]
+        float(component_weights["w_behavior"]) * scored["B"]
+        + float(component_weights["w_content"]) * scored["C"]
+        + float(component_weights["w_price"]) * scored["P"]
+        + float(component_weights["w_quality"]) * scored["Q"]
+        + float(component_weights["w_freshness"]) * scored["F"]
     )
 
     return scored.sort_values("score", ascending=False).reset_index(drop=True)

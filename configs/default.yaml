@@ -67,6 +67,21 @@ embeddings:
       retry_backoff_seconds: 1.0
       api_key_env: OPENAI_API_KEY
 
+discovery_weights:
+  mode: static
+  learned_weights_path: discovery_weights.json
+
+discovery_tuning:
+  enabled: false
+  selection_metric: ndcg@4
+  tie_break_metric: hit@4
+  guardrails:
+    max_candidate_recall_regression: 0.05
+    min_ild_absolute: 0.85
+  search:
+    num_trials: 64
+    seed: 42
+
 evaluation:
   buy_gain: 3.0
   view_gain: 1.0

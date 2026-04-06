@@ -238,6 +238,27 @@ Behavior:
 - adds `embeddings.scope_max_items: 1000`
 - useful when you want a cheaper, smaller API-backed run
 
+### Discovery Weight Tuning Run
+
+```bash
+python run_discovery_tuning.py --config configs/default.yaml
+```
+
+Behavior:
+
+- runs forward-chaining temporal tuning for discovery weights
+- optimizes for `ndcg@4` with `hit@4` tie-breaks
+- enforces guardrails for `candidate_recall` and `ild@4`
+- writes `artifacts/discovery_weights.json` plus tuning reports
+
+To consume learned weights in pipeline runs, set:
+
+```yaml
+discovery_weights:
+  mode: learned
+  learned_weights_path: discovery_weights.json
+```
+
 ## 6. How Model Training Works
 
 Slot-1 supports three modes:

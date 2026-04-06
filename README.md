@@ -259,6 +259,28 @@ Current benchmark status on April 5, 2026:
 - Scoped Gemini `configs/gemini_free_small.yaml` (`20260405T131059Z`): `slot1_hit@1=0.4`, `candidate_recall=0.2682`, `best_future_relevant_rank_pre_rerank=155.0`, `hit@4=0.6`, `recall@4=0.0417`, `ndcg@4=0.1265`, `ild@4=0.9786`
 - Interpretation: after the full-fidelity scope fix and strict final candidate cap, `gemini_free_small` is the best current discovery configuration in the repo. `slot1` remains tied at `0.4` for heuristic, CatBoost, and Gemini-backed discovery runs because slot 1 is largely independent of the discovery embedding provider.
 
+## Trainable Discovery Weights
+
+Discovery scoring can now run in two modes:
+
+- `discovery_weights.mode: static` (default): use config-defined/fallback weights
+- `discovery_weights.mode: learned`: load tuned weights from `artifacts/discovery_weights.json`
+
+Tune weights offline with forward-chaining temporal validation:
+
+```bash
+. .venv/bin/activate
+python run_discovery_tuning.py --config configs/default.yaml
+```
+
+This writes:
+
+- `artifacts/discovery_weights.json`
+- `artifacts/discovery_weights_report.json`
+- `artifacts/discovery_horizon_report.json`
+
+The tuner optimizes `ndcg@4`, tie-breaks on `hit@4`, and applies guardrails on `candidate_recall` and `ild@4`.
+
 ## Run Tests
 
 ```bash

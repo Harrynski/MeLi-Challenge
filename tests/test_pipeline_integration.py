@@ -768,6 +768,145 @@ class PipelineIntegrationTests(unittest.TestCase):
             self.assertEqual(report["recommended_horizon_days"], 21)
             self.assertEqual(horizon_report["recommended_horizon_days"], 21)
 
+    def test_pipeline_learned_discovery_weights_mode_uses_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            artifacts_dir = Path(tmp_dir) / "artifacts"
+            artifacts_dir.mkdir(parents=True, exist_ok=True)
+            weights_payload = {
+                "version": 1,
+                "config": {
+                    "embeddings_provider": "tfidf_svd",
+                    "label_horizon_days": 28,
+                },
+                "weights": {
+                    "component_weights": {
+                        "w_behavior": 0.20,
+                        "w_content": 0.60,
+                        "w_price": 0.15,
+                        "w_quality": 0.03,
+                        "w_freshness": 0.02,
+                    },
+                    "semantic_feature_weights": {
+                        "sim_user_embedding": 0.30,
+                        "sim_buy_embedding": 0.20,
+                        "sim_view_embedding": 0.10,
+                        "sim_recent_buys_max": 0.15,
+                        "sim_recent_views_max": 0.10,
+                        "sim_recent_interactions_mean": 0.10,
+                        "semantic_similarity": 0.05,
+                    },
+                    "content_blend_weight": 0.45,
+                },
+            }
+            (artifacts_dir / "discovery_weights.json").write_text(
+                json.dumps(weights_payload),
+                encoding="utf-8",
+            )
+
+            cfg_path = Path(tmp_dir) / "learned_weights_config.yaml"
+            cfg_path.write_text(
+                "\n".join(
+                    [
+                        "paths:",
+                        "  data_dir: data",
+                        f"  artifacts_dir: {artifacts_dir}",
+                        "  catalog_file: MLA_150K_2025.json",
+                        "  user_glob: user*_activity.json",
+                        "split:",
+                        "  cutoff_date: '2025-02-01'",
+                        "  eval_end_date: '2025-03-01'",
+                        "rolling_windows:",
+                        "  label_horizon_days: 28",
+                        "  horizon_grid_days: [21, 28]",
+                        "  snapshot_start_date: '2024-06-01'",
+                        "  validation_start_date: '2024-09-01'",
+                        "  snapshot_cadence: monthly",
+                        "slot1:",
+                        "  min_days_since_last_buy: 3",
+                        "  min_prob_threshold: 0.55",
+                        "discovery:",
+                        "  w_behavior: 0.20",
+                        "  w_content: 0.60",
+                        "  w_price: 0.15",
+                        "  w_quality: 0.10",
+                        "  w_freshness: 0.05",
+                        "  mmr_lambda: 0.75",
+                        "  max_same_category_in_4: 2",
+                        "  near_duplicate_title_threshold: 0.9",
+                        "  recent_window_days: 14",
+                        "  max_profile_events: 50",
+                        "  max_candidates: 1000",
+                        "  per_category_limit: 200",
+                        "  global_quality_fallback: 500",
+                        "embeddings:",
+                        "  enabled: false",
+                        "discovery_weights:",
+                        "  mode: learned",
+                        "  learned_weights_path: discovery_weights.json",
+                        "evaluation:",
+                        "  buy_gain: 3.0",
+                        "  view_gain: 1.0",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            run(str(cfg_path))
+            report_payload = json.loads((artifacts_dir / "discovery_weights_report.json").read_text(encoding="utf-8"))
+            active = report_payload["active_weights"]
+            self.assertEqual(active["mode"], "learned")
+            self.assertTrue(str(active["source"]).endswith("discovery_weights.json"))
+            self.assertAlmostEqual(float(active["component_weights"]["w_content"]), 0.60, places=6)
+
+    def test_pipeline_learned_discovery_weights_mode_fails_without_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            artifacts_dir = Path(tmp_dir) / "artifacts"
+            artifacts_dir.mkdir(parents=True, exist_ok=True)
+            cfg_path = Path(tmp_dir) / "missing_learned_weights.yaml"
+            cfg_path.write_text(
+                "\n".join(
+                    [
+                        "paths:",
+                        "  data_dir: data",
+                        f"  artifacts_dir: {artifacts_dir}",
+                        "  catalog_file: MLA_150K_2025.json",
+                        "  user_glob: user*_activity.json",
+                        "split:",
+                        "  cutoff_date: '2025-02-01'",
+                        "  eval_end_date: '2025-03-01'",
+                        "slot1:",
+                        "  min_days_since_last_buy: 3",
+                        "  min_prob_threshold: 0.55",
+                        "discovery:",
+                        "  w_behavior: 0.20",
+                        "  w_content: 0.60",
+                        "  w_price: 0.15",
+                        "  w_quality: 0.10",
+                        "  w_freshness: 0.05",
+                        "  mmr_lambda: 0.75",
+                        "  max_same_category_in_4: 2",
+                        "  near_duplicate_title_threshold: 0.9",
+                        "  recent_window_days: 14",
+                        "  max_profile_events: 50",
+                        "  max_candidates: 1000",
+                        "  per_category_limit: 200",
+                        "  global_quality_fallback: 500",
+                        "embeddings:",
+                        "  enabled: false",
+                        "discovery_weights:",
+                        "  mode: learned",
+                        "  learned_weights_path: discovery_weights.json",
+                        "evaluation:",
+                        "  buy_gain: 3.0",
+                        "  view_gain: 1.0",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            with self.assertRaises(ValueError):
+                run(str(cfg_path))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,7 @@ from pathlib import Path
 import pandas as pd
 
 from src.discovery import build_user_intent, mmr_rerank_topk, retrieve_candidates, score_discovery_candidates
+from src.discovery_weights import discovery_weight_profile_to_dict, resolve_runtime_discovery_weight_profile
 from src.embeddings import build_user_embedding_profile, ensure_item_embeddings
 from src.eval import aggregate_metrics, analyze_candidate_pool, eval_slot1, eval_slots_2_5, split_train_eval
 from src.io_utils import load_catalog_ndjson, load_user_events, prepare_catalog_features
@@ -325,6 +326,17 @@ def run(cfg_path: str, slot1_model_override: str | None = None, run_id: str | No
         cfg=cfg,
     )
     item_store = ensure_item_embeddings(embedding_catalog_df, artifacts_dir=artifacts_dir, cfg=cfg)
+    discovery_weight_profile = resolve_runtime_discovery_weight_profile(cfg=cfg, artifacts_dir=artifacts_dir)
+    discovery_weight_report = {
+        "run_id": run_id,
+        "active_weights": discovery_weight_profile_to_dict(discovery_weight_profile),
+    }
+    _write_json_outputs(
+        base_dir=artifacts_dir,
+        run_dir=run_artifacts_dir,
+        filename="discovery_weights_report.json",
+        payload=discovery_weight_report,
+    )
 
     # Slot 1: compute shared stats once, then optionally train a supervised rescoring model.
     slot1_stats = build_slot1_stats(train_events_by_user, full_catalog_df)
@@ -481,6 +493,7 @@ def run(cfg_path: str, slot1_model_override: str | None = None, run_id: str | No
             cfg,
             item_store=item_store,
             embedding_profile=embedding_profile,
+            weight_profile=discovery_weight_profile,
         )
         reranked = mmr_rerank_topk(scored, full_catalog_df, k=4, cfg=cfg)
 
@@ -622,4 +635,5 @@ def run(cfg_path: str, slot1_model_override: str | None = None, run_id: str | No
             "full_catalog_item_count": int(len(full_catalog_df)),
             "metadata": embedding_metadata,
         },
+        "discovery_weights": discovery_weight_profile_to_dict(discovery_weight_profile),
     }
