@@ -1,5 +1,17 @@
 # Modeling Design Review and Final Choice
 
+## 0) Current implementation note
+
+This document captures the original modeling review that led to the current heuristic-first architecture. Some parts are now historical.
+
+For the latest repo state, future agents should also read `README.md`, `AGENTS.md`, and `discussion/02_ml_model_design.md`. In particular:
+
+- `src/rolling_windows.py` now contains the shared rolling-window and forward-chaining logic for supervised training.
+- `src/slot1_temporal.py` and `src/slot1_training.py` now contain the slot-1-specific temporal and training-table helpers.
+- both `src/slot1_logistic.py` and `src/slot1_catboost.py` use that same rolling temporal path,
+
+When this document disagrees with current code behavior, treat the current code and the newer handoff docs as authoritative.
+
 ## 1) Challenge objective and practical constraints
 
 The MeLi challenge asks for a personalized 5-item carousel per user:
@@ -76,7 +88,7 @@ Supervised label for near-future repurchase.
 - Requires careful temporal labeling and negative sampling to be stable.
 
 **Verdict**  
-Not the best primary choice for the current dataset and challenge timeline.
+This was originally not the best primary choice for the first implementation pass. Since then, the repo has added supervised logistic and CatBoost slot-1 paths under a shared rolling-window temporal protocol, while keeping the heuristic model as the baseline and fallback.
 
 ---
 

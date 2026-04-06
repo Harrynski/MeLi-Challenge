@@ -1,5 +1,17 @@
 from __future__ import annotations
 
+"""
+I/O and feature preparation utilities.
+
+This module is the "data contract" for the rest of the pipeline:
+- Loads raw catalog + user event files into DataFrames.
+- Builds derived catalog features used by retrieval/ranking/evaluation:
+  - normalized title (`title_clean`)
+  - numeric price (`price_value`)
+  - quality prior from 6-month views/buys (`quality_prior`)
+  - embedding source text (`embedding_text`) used by `src/embeddings.py`
+"""
+
 import json
 import re
 from pathlib import Path
@@ -8,7 +20,20 @@ import numpy as np
 import pandas as pd
 
 
+EMBEDDING_TEXT_RECIPE = [
+    "title",
+    "category_id",
+    "condition",
+    "listing_type",
+    "shipping_type",
+    "seller_info.seller_reputation",
+    "status",
+    "tags",
+]
+
+
 def _normalize_title(text: str) -> str:
+    """Normalize a title for lexical features (lowercase, strip punctuation, collapse spaces)."""
     text = (text or "").lower()
     text = re.sub(r"[^a-z0-9\s]+", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
@@ -16,6 +41,7 @@ def _normalize_title(text: str) -> str:
 
 
 def _safe_nested_number(obj: dict, *keys: str, default: float = 0.0) -> float:
+    """Safely read a nested numeric field from a dict, returning `default` if missing/invalid."""
     cur = obj
     for key in keys:
         if not isinstance(cur, dict) or key not in cur:
@@ -27,7 +53,20 @@ def _safe_nested_number(obj: dict, *keys: str, default: float = 0.0) -> float:
         return default
 
 
+def _safe_nested_text(obj: dict, *keys: str, default: str = "") -> str:
+    """Safely read a nested text field from a dict, returning `default` if missing/None."""
+    cur = obj
+    for key in keys:
+        if not isinstance(cur, dict) or key not in cur:
+            return default
+        cur = cur[key]
+    if cur is None:
+        return default
+    return str(cur).strip()
+
+
 def _sum_monthly(stats_obj: dict, field: str) -> float:
+    """Sum a monthly stats dict like `stats[field] = {month: value, ...}` into a float."""
     values = (stats_obj or {}).get(field, {})
     if not isinstance(values, dict):
         return 0.0
@@ -41,6 +80,7 @@ def _sum_monthly(stats_obj: dict, field: str) -> float:
 
 
 def load_catalog_ndjson(path: str) -> pd.DataFrame:
+    """Load the catalog from newline-delimited JSON into a DataFrame."""
     records: list[dict] = []
     file_path = Path(path)
 
@@ -61,6 +101,12 @@ def load_catalog_ndjson(path: str) -> pd.DataFrame:
 
 
 def load_user_events(path: str, user_id: str) -> pd.DataFrame:
+    """
+    Load a user's activity JSON file into a normalized events DataFrame.
+
+    Expected schema (per row): `{date, type, item_id}`.
+    Adds `user_id` and normalizes `date`, `type`, and `item_id` dtypes.
+    """
     file_path = Path(path)
     with file_path.open("r", encoding="utf-8") as f:
         events = json.load(f)
@@ -83,7 +129,60 @@ def load_user_events(path: str, user_id: str) -> pd.DataFrame:
     return df
 
 
+def build_catalog_embedding_text(record: dict) -> str:
+    """
+    Build the canonical text representation used for item embeddings.
+
+    This uses a subset of stable catalog fields (title + structured metadata) and
+    produces a multi-line text block. `src/embeddings.py` consumes `embedding_text`
+    to build item vectors.
+    """
+    rec = record if isinstance(record, dict) else {}
+    parts = []
+
+    title = str(rec.get("title", "") or "").strip()
+    category_id = rec.get("category_id")
+    condition = str(rec.get("condition", "") or "").strip()
+    listing_type = str(rec.get("listing_type", "") or "").strip()
+    shipping_type = str(rec.get("shipping_type", "") or "").strip()
+    status = str(rec.get("status", "") or "").strip()
+    seller_reputation = _safe_nested_text(rec, "seller_info", "seller_reputation")
+
+    tags = rec.get("tags", [])
+    tags = tags if isinstance(tags, list) else []
+    tag_text = " ".join(str(tag).strip() for tag in tags if str(tag).strip())
+
+    if title:
+        parts.append(f"title: {title}")
+    if category_id is not None and str(category_id).strip():
+        parts.append(f"category: {category_id}")
+    if condition:
+        parts.append(f"condition: {condition}")
+    if listing_type:
+        parts.append(f"listing_type: {listing_type}")
+    if shipping_type:
+        parts.append(f"shipping_type: {shipping_type}")
+    if seller_reputation:
+        parts.append(f"seller_reputation: {seller_reputation}")
+    if status:
+        parts.append(f"status: {status}")
+    if tag_text:
+        parts.append(f"tags: {tag_text}")
+
+    return "\n".join(parts)
+
+
 def prepare_catalog_features(catalog_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Prepare the catalog feature table used by retrieval, ranking, and evaluation.
+
+    Adds:
+    - `title_clean`: normalized title for lexical matching
+    - `price_value`: numeric price (median-imputed)
+    - `total_views_6m` / `total_buys_6m`: summed monthly stats
+    - `quality_prior`: simple popularity proxy from normalized log views/buys
+    - `embedding_text`: embedding source text for `src/embeddings.py`
+    """
     df = catalog_df.copy()
 
     if "title" not in df.columns:
@@ -91,6 +190,27 @@ def prepare_catalog_features(catalog_df: pd.DataFrame) -> pd.DataFrame:
 
     df["item_id"] = df["item_id"].astype("int64")
     df["category_id"] = df.get("category_id", pd.Series([np.nan] * len(df))).fillna(-1).astype("int64")
+    df["condition"] = df.get("condition", pd.Series([""] * len(df))).fillna("").astype(str)
+    df["listing_type"] = df.get("listing_type", pd.Series([""] * len(df))).fillna("").astype(str)
+    df["shipping_type"] = df.get("shipping_type", pd.Series([""] * len(df))).fillna("").astype(str)
+    df["status"] = df.get("status", pd.Series([""] * len(df))).fillna("").astype(str)
+
+    seller_reputation = []
+    tag_text = []
+    embedding_text = []
+    for rec in catalog_df.to_dict(orient="records"):
+        record = rec if isinstance(rec, dict) else {}
+        reputation = _safe_nested_text(record, "seller_info", "seller_reputation")
+        tags = record.get("tags", [])
+        tags = tags if isinstance(tags, list) else []
+
+        seller_reputation.append(reputation)
+        tag_text.append(" ".join(str(tag).strip() for tag in tags if str(tag).strip()))
+        embedding_text.append(build_catalog_embedding_text(record))
+
+    df["seller_reputation"] = seller_reputation
+    df["tag_text"] = tag_text
+    df["embedding_text"] = embedding_text
 
     df["price_value"] = [
         _safe_nested_number(rec if isinstance(rec, dict) else {}, "price", default=np.nan)
@@ -135,6 +255,13 @@ def prepare_catalog_features(catalog_df: pd.DataFrame) -> pd.DataFrame:
         "title",
         "title_clean",
         "category_id",
+        "condition",
+        "listing_type",
+        "shipping_type",
+        "seller_reputation",
+        "status",
+        "tag_text",
+        "embedding_text",
         "price_value",
         "total_views_6m",
         "total_buys_6m",

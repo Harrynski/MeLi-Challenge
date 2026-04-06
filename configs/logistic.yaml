@@ -1,0 +1,82 @@
+paths:
+  data_dir: data
+  artifacts_dir: artifacts
+  catalog_file: MLA_150K_2025.json
+  user_glob: user*_activity.json
+
+split:
+  cutoff_date: "2025-02-01"
+  eval_end_date: "2025-03-01"
+
+slot1:
+  model: logistic
+  min_days_since_last_buy: 3
+  min_prob_threshold: 0.55
+
+rolling_windows:
+  label_horizon_days: 28
+  horizon_grid_days: [21, 28]
+  snapshot_start_date: "2024-06-01"
+  validation_start_date: "2024-09-01"
+  snapshot_cadence: monthly
+
+slot1_validation:
+  candidate_pool: repeat_only
+  selection_metric: slot1_hit@1
+  tie_break_metric: average_precision
+
+slot1_logistic:
+  tune: true
+  cv_folds: 3
+  c_values: [0.01, 0.1, 1.0, 3.0, 10.0]
+  penalties: ["l1", "l2"]
+  solvers: ["liblinear"]
+  class_weight_options: ["balanced", null]
+  max_iter_values: [500, 1000]
+  fit_intercept_options: [true, false]
+
+discovery:
+  w_behavior: 0.20
+  w_content: 0.60
+  w_price: 0.15
+  w_quality: 0.10
+  w_freshness: 0.05
+  mmr_lambda: 0.75
+  max_same_category_in_4: 2
+  near_duplicate_title_threshold: 0.9
+  recent_window_days: 14
+  max_profile_events: 60
+  max_candidates: 2000
+  per_category_limit: 300
+  global_quality_fallback: 700
+
+embeddings:
+  enabled: true
+  provider: tfidf_svd
+  force_rebuild: false
+  semantic_top_k: 250
+  content_blend_weight: 0.45
+  buy_base_weight: 1.0
+  view_base_weight: 0.35
+  buy_decay_days: 45.0
+  view_decay_days: 21.0
+  recent_item_top_n: 10
+  providers:
+    tfidf_svd:
+      min_df: 2
+      max_features: 12000
+      ngram_max: 2
+      n_components: 128
+    openai_compatible:
+      endpoint_url: https://api.openai.com/v1/embeddings
+      model: text-embedding-3-small
+      dimensions: 0
+      batch_size: 64
+      timeout_seconds: 60.0
+      max_retries: 3
+      retry_backoff_seconds: 1.0
+      api_key_env: OPENAI_API_KEY
+
+evaluation:
+  buy_gain: 3.0
+  view_gain: 1.0

@@ -67,7 +67,7 @@ In code, this is implemented in $src/eval.py$ ($split_train_eval$).
 
 ## 3) Slot 1 Metrics (Repurchase)
 
-### 3.1 $slot1_hit@1$
+### 3.1 `slot1_hit@1`
 
 Definition:
 
@@ -87,7 +87,7 @@ Interpretation:
 - Directly measures whether the single repurchase choice was correct.
 - Good for precision-oriented first-slot behavior.
 
-### 3.2 $slot1_future_buy_count$
+### 3.2 `slot1_future_buy_count`
 
 Definition:
 
@@ -110,14 +110,14 @@ So in $recall@4$, **P means the four recommended discovery items**.
 
 Let eval positives be:
 
-- $V_eval$: viewed items in eval window
-- $B_eval$: bought items in eval window
+- $V_{eval}$: viewed items in eval window
+- $B_{eval}$: bought items in eval window
 
 $$
 R_{eval} = V_{eval} \cup B_{eval}
 $$
 
-### 4.1 $hit@4$
+### 4.1 `hit@4`
 
 Definition:
 
@@ -133,7 +133,7 @@ Interpretation:
 
 - Measures whether we surfaced at least one relevant discovery item.
 
-### 4.2 $recall@4$
+### 4.2 `recall@4`
 
 Definition:
 
@@ -145,7 +145,7 @@ Interpretation:
 
 - Coverage of relevant eval items captured by the top-4 list.
 
-### 4.3 $ndcg@4$
+### 4.3 `ndcg@4`
 
 We use graded relevance:
 
@@ -227,13 +227,21 @@ $$
 NDCG@4 = \frac{DCG@4}{4.5}
 $$
 
-### 4.4 $ild@4$ (Intra-List Diversity)
+### 4.4 `ild@4` (Intra-List Diversity)
 
 Pairwise item similarity is computed as:
 
 $$
 sim(i,j)=0.7\cdot Jaccard(title_i,title_j) + 0.3\cdot 1[category_i=category_j]
 $$
+
+Where **Jaccard** measures overlap between two sets. If we treat each title as the set of its (normalized) tokens/words, then:
+
+$$
+Jaccard(A,B)=\frac{|A \cap B|}{|A \cup B|}
+$$
+
+It ranges from **0** (no shared tokens) to **1** (identical token sets). The indicator term $1[category_i=category_j]$ is **1** when categories match and **0** otherwise.
 
 Then diversity is:
 
@@ -246,7 +254,7 @@ Interpretation:
 - Higher means more diverse carousel content.
 - Prevents near-duplicate recommendation lists.
 
-### 4.5 $future_relevant_count$
+### 4.5 `future_relevant_count`
 
 Definition:
 
@@ -279,10 +287,10 @@ Implemented in $src/eval.py$ ($aggregate_metrics$).
 
 ## 6) Why These Metrics Were Chosen
 
-- $slot1_hit@1$ aligns with strict first-slot precision objective.
-- $hit@4$ + $recall@4$ capture discovery usefulness and coverage.
-- $ndcg@4$ adds ranking sensitivity and stronger reward for buys.
-- $ild@4$ ensures diversity, critical for carousel UX.
+- `slot1_hit@1` aligns with strict first-slot precision objective.
+- `hit@4` + `recall@4` capture discovery usefulness and coverage.
+- `ndcg@4` adds ranking sensitivity and stronger reward for buys.
+- `ild@4` ensures diversity, critical for carousel UX.
 
 Together they evaluate: **accuracy, ranking quality, and variety**.
 
@@ -299,10 +307,9 @@ To keep evaluation valid:
 
 - Small number of users means high variance in macro metrics.
 - Offline relevance uses observed events, not true latent preference.
-- $hit@4$ can look optimistic for highly active users.
+- `hit@4` can look optimistic for highly active users.
 - Diversity metric depends on title/category metadata quality.
 
-For challenge delivery, this is still a strong and defensible offline protocol.
 
 ## 9) Optional Extensions
 
