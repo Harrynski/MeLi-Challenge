@@ -38,6 +38,24 @@ def _build_pipeline(
     max_iter: int = 1000,
     fit_intercept: bool = True,
 ) -> Pipeline:
+    penalty_normalized: str | None
+    if isinstance(penalty, str) and penalty.lower() in {"none", "null"}:
+        penalty_normalized = None
+    else:
+        penalty_normalized = penalty
+
+    if penalty_normalized is None:
+        c_resolved = np.inf
+        l1_ratio = 0.0
+    elif str(penalty_normalized).lower() == "l2":
+        c_resolved = float(c_value)
+        l1_ratio = 0.0
+    elif str(penalty_normalized).lower() == "l1":
+        c_resolved = float(c_value)
+        l1_ratio = 1.0
+    else:
+        raise ValueError(f"Unsupported logistic penalty: {penalty_normalized!r}")
+
     return Pipeline(
         steps=[
             ("scaler", StandardScaler()),
@@ -48,8 +66,8 @@ def _build_pipeline(
                     class_weight=_normalize_class_weight(class_weight),
                     solver=str(solver),
                     random_state=42,
-                    C=float(c_value),
-                    penalty=penalty,
+                    C=float(c_resolved),
+                    l1_ratio=float(l1_ratio),
                     fit_intercept=bool(fit_intercept),
                 ),
             ),

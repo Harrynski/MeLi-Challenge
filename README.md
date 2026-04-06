@@ -55,13 +55,14 @@ Detailed rationale and option-by-option review:
 
 ## Requirements
 
-Python 3.9+.
+Python 3.9+ (Python 3.11 recommended).
 
 Install dependencies:
 
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
+python -m pip install --upgrade pip setuptools wheel
 pip install -r requirements.txt
 ```
 
@@ -158,6 +159,8 @@ Airflow remains optional in this branch. If you want the local runtime extras:
 ```bash
 pip install -r requirements-airflow.txt
 ```
+
+Note for macOS: if you hit a `google-re2` build error (missing `absl/...` headers) while installing the optional Airflow extras, prefer switching to Python 3.11 and upgrading pip so it can pick up prebuilt wheels. If you still need Airflow, install it using Apache Airflow's published constraints file for your exact Airflow + Python version (Airflow recommends this to avoid source builds).
 
 Useful docs:
 

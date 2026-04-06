@@ -53,6 +53,7 @@ Create and activate the virtual environment:
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
+python -m pip install --upgrade pip setuptools wheel
 pip install -r requirements.txt
 ```
 
@@ -60,6 +61,18 @@ Optional Airflow extras:
 
 ```bash
 pip install -r requirements-airflow.txt
+```
+
+Troubleshooting (macOS): if the Airflow install fails trying to compile `google-re2` with an error like `fatal error: 'absl/strings/string_view.h' file not found`, it usually means pip fell back to building a C++ extension from source. The two most reliable fixes are:
+
+- Use Python 3.11 for your `.venv` (this matches the repo `Dockerfile`) and upgrade pip so wheels are preferred.
+- If you still need Airflow locally, install it using Apache Airflow's official constraints file for your exact Airflow + Python version (Airflow recommends this to avoid brittle source builds). Example pattern:
+
+```bash
+AIRFLOW_VERSION=2.10.0
+PYTHON_VERSION=3.11
+pip install "apache-airflow==${AIRFLOW_VERSION}" \
+  --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-${AIRFLOW_VERSION}/constraints-${PYTHON_VERSION}.txt"
 ```
 
 The main Python dependencies are:
